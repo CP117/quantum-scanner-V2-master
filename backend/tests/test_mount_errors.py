@@ -4,8 +4,9 @@ Before Phase 3 a router that failed to import left a log line (or, for
 threads_debug, nothing) and its pages returned 404.  The prediction
 tracker had been unmounted this way since the repo was imported.
 
-These tests never import app.main, because importing it starts the
-scanner; main.py is checked with ast instead.
+These tests check main.py with ast instead of importing app.main
+(before Phase 5 importing it started the scanner; test_runtime.py now
+covers importing it).
 """
 from __future__ import annotations
 

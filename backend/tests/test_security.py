@@ -1,7 +1,8 @@
 """Tests for app/security.py: the admin guard, CORS order and error handler.
 
 Builds a small FastAPI app with the same middleware order as app/main.py
-instead of importing app.main (which starts the whole scanner).
+instead of importing app.main (which, before Phase 5, started the whole
+scanner).
 """
 from __future__ import annotations
 

@@ -328,4 +328,6 @@ echo ""
 # --- 8) launch FastAPI via uvicorn --------------------------
 # Suppress yfinance's internal Pandas FutureWarning / DeprecationWarning floods.
 export PYTHONWARNINGS="ignore::FutureWarning,ignore::DeprecationWarning"
-"$VENV_PY" -m uvicorn app.main:app --host "$BIND_HOST" --port "$PORT"
+# On Ctrl+C, open requests get 3 s to finish; then the app stops its
+# background services within MRD_SHUTDOWN_TIMEOUT_SECONDS (default 10).
+"$VENV_PY" -m uvicorn app.main:app --host "$BIND_HOST" --port "$PORT" --timeout-graceful-shutdown 3
