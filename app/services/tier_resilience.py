@@ -38,6 +38,7 @@ from collections import deque
 from typing import Deque, Dict, Optional, Tuple
 
 from app.config import settings
+from app.services import runtime
 
 log = logging.getLogger('app.tier_resilience')
 
@@ -231,28 +232,33 @@ def get_tier_health() -> dict:
 # Watchdog loop
 # ---------------------------------------------------------------------------
 
+WATCHDOG_THREAD_NAME = 'tier-watchdog'
+_WATCHDOG_INTERVAL_S = 30.0
+_wdog_stop = threading.Event()
+
+
 def _watchdog_loop() -> None:
-    """Background daemon: poll each tier's heartbeat age every 30 s."""
-    while True:
-        time.sleep(30.0)
-        for state in _states.values():
+    """Background loop: poll each tier's heartbeat age every 30 s until stopped."""
+    while not _wdog_stop.wait(_WATCHDOG_INTERVAL_S):
+        for state in list(_states.values()):
             try:
                 state.check_watchdog()
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as exc:  # noqa: BLE001 - one bad tier must not stop the others
+                log.warning(
+                    'tier_resilience: watchdog check failed: %s: %s', type(exc).__name__, exc,
+                )
+        runtime.REGISTRY.heartbeat(WATCHDOG_THREAD_NAME)
 
 
-_wdog_started = False
-_wdog_lock = threading.Lock()
-
-
-def start_watchdog() -> None:
-    """Start the watchdog background thread.  Idempotent."""
-    global _wdog_started
-    with _wdog_lock:
-        if _wdog_started:
-            return
-        _wdog_started = True
-    t = threading.Thread(target=_watchdog_loop, name='tier-watchdog', daemon=True)
-    t.start()
+def start_watchdog() -> runtime.ServiceHandle:
+    """Start the watchdog background thread. Idempotent; returns its handle."""
+    if runtime.REGISTRY.is_running(WATCHDOG_THREAD_NAME):
+        return runtime.REGISTRY.get(WATCHDOG_THREAD_NAME)
+    handle = runtime.REGISTRY.start(WATCHDOG_THREAD_NAME, _watchdog_loop, stop_event=_wdog_stop)
     log.info('tier_resilience: watchdog thread started')
+    return handle
+
+
+def stop_watchdog(timeout: float = 5.0) -> bool:
+    """Stop the watchdog thread; True when it ended within *timeout*."""
+    return runtime.REGISTRY.stop(WATCHDOG_THREAD_NAME, timeout)

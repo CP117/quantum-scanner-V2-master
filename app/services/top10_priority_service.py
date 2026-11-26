@@ -34,12 +34,13 @@ from __future__ import annotations
 import logging
 import threading
 import time
-from typing import Optional
+
+from app.services import runtime
 
 log = logging.getLogger('app.top10_priority')
 
 # Module-level singleton state
-_thread: Optional[threading.Thread] = None
+LANE_THREAD_NAME = 'top10-priority-lane'
 _stop_event = threading.Event()
 _started_at: float = 0.0
 _last_tick_at: float = 0.0
@@ -434,45 +435,41 @@ def _priority_lane_loop(interval_seconds: float, top_n: int) -> None:
              _total_ticks, _total_symbols_rescored)
 
 
-def start_top10_priority_lane(interval_seconds: float = 2.0, top_n: int = 10) -> bool:
+def start_top10_priority_lane(
+    interval_seconds: float = 2.0, top_n: int = 10,
+) -> runtime.ServiceHandle | None:
     """Start the priority lane if the variant gate allows it.
 
-    Returns True if a thread was started (or was already running), False
-    if the gate is closed (main app build).  Safe to call repeatedly.
+    Returns the lane's handle (the running one when it already runs), or
+    None when the gate is closed (main app build). Safe to call repeatedly.
     """
-    global _thread, _started_at
+    global _started_at
     from app.services.universe_service import is_leveraged_variant
 
     if not is_leveraged_variant():
         log.debug('top10_priority_lane: NOT starting — main-app build (not leveraged variant)')
-        return False
+        return None
 
-    if _thread is not None and _thread.is_alive():
+    if runtime.REGISTRY.is_running(LANE_THREAD_NAME):
         log.debug('top10_priority_lane: already running — start() is a no-op')
-        return True
+        return runtime.REGISTRY.get(LANE_THREAD_NAME)
 
-    _stop_event.clear()
     _started_at = time.time()
-    _thread = threading.Thread(
-        target=_priority_lane_loop,
+    return runtime.REGISTRY.start(
+        LANE_THREAD_NAME, _priority_lane_loop,
         args=(float(interval_seconds), int(top_n)),
-        name='top10-priority-lane',
-        daemon=True,
+        stop_event=_stop_event,
     )
-    _thread.start()
-    return True
 
 
 def stop_top10_priority_lane(timeout: float = 5.0) -> None:
     """Request shutdown (used by tests / clean restarts)."""
-    _stop_event.set()
-    if _thread is not None and _thread.is_alive():
-        _thread.join(timeout=timeout)
+    runtime.REGISTRY.stop(LANE_THREAD_NAME, timeout)
 
 
 def get_status() -> dict:
     """Telemetry surface for /api/system/variant and operator debugging."""
-    running = _thread is not None and _thread.is_alive()
+    running = runtime.REGISTRY.is_running(LANE_THREAD_NAME)
     return {
         'running': running,
         'started_at_epoch': _started_at if running else 0.0,

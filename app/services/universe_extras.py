@@ -19,6 +19,8 @@ from typing import Any
 
 import requests
 
+from app.services import runtime
+
 log = logging.getLogger('app.universe_extras')
 
 _DATA_DIR = Path(__file__).resolve().parent.parent.parent / 'data'
@@ -207,11 +209,16 @@ def get_nasdaq_listing_rows() -> list[dict]:
         return []
 
 
-def refresh_nasdaq_in_background() -> None:
-    """Fire-and-forget background refresh (called from app startup)."""
-    def _run():
-        try:
-            refresh_nasdaq_listing(force=False)
-        except Exception:
-            pass
-    threading.Thread(target=_run, daemon=True, name='nasdaq-refresh').start()
+NASDAQ_REFRESH_THREAD_NAME = 'nasdaq-refresh'
+
+
+def _refresh_nasdaq_once() -> None:
+    try:
+        refresh_nasdaq_listing(force=False)
+    except Exception as exc:  # noqa: BLE001 - the cached listing stays in use
+        log.warning('NASDAQ listing refresh failed: %s: %s', type(exc).__name__, exc)
+
+
+def refresh_nasdaq_in_background() -> runtime.ServiceHandle:
+    """Refresh the NASDAQ listing once on a registered background thread (app startup)."""
+    return runtime.REGISTRY.start(NASDAQ_REFRESH_THREAD_NAME, _refresh_nasdaq_once)

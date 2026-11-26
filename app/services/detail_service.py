@@ -5,6 +5,7 @@ import time
 import yfinance as yf
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 from app.config import settings
+from app.services import runtime
 from app.services.universe_service import get_symbol_identity
 from app.services.provider_session import mark_provider_failure
 from app.services.quote_cache import get_cached_quote, cached_quote_is_usable, quote_age_seconds, save_quote
@@ -17,7 +18,9 @@ log = logging.getLogger('app.detail')
 
 # Module-level pool reused across calls; sized small because each manual refresh
 # only needs 3-4 parallel slots and we don't want to compete with the scanner.
-_DETAIL_FETCH_POOL = ThreadPoolExecutor(max_workers=8, thread_name_prefix='detail-fetch')
+_DETAIL_FETCH_POOL = runtime.REGISTRY.register_executor(
+    'detail-fetch', ThreadPoolExecutor(max_workers=8, thread_name_prefix='detail-fetch'),
+)
 
 # Detail fetch timeout: prevent hung provider calls from blocking forever
 _DETAIL_FETCH_TIMEOUT_S = 20.0

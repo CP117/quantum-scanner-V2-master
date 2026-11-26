@@ -153,4 +153,5 @@ def test_managed_maintenance_loop_owns_quote_flush_ticks(monkeypatch):
         assert flushed.wait(0.5)
     finally:
         maintenance_service.stop_maintenance_thread()
-    assert not maintenance_service._thread.is_alive()
+    from app.services import runtime
+    assert not runtime.REGISTRY.is_running(maintenance_service.MAINTENANCE_THREAD_NAME)

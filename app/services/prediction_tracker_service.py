@@ -72,7 +72,7 @@ from threading import Lock
 from typing import Any, Callable, Iterable, Iterator
 from zoneinfo import ZoneInfo
 
-from app.services import quote_math
+from app.services import quote_math, runtime
 
 log = logging.getLogger('app.prediction_tracker')
 
@@ -1035,7 +1035,8 @@ def evaluate_expired_predictions(
     Returns evaluated, unresolved, retry_later, retry_reasons, checked
     (rows looked at), still_open (expired rows still open afterwards),
     not_yet_expired and busy (True when another pass was running, and
-    this one did nothing).
+    this one did nothing). Once the app begins shutting down the pass
+    stops before its next row.
     """
     moment = _parse_utc(now) if now is not None else _utcnow()
     if moment is None:
@@ -1066,6 +1067,10 @@ def evaluate_expired_predictions(
         reasons: Counter[str] = Counter()
         stamp = moment.isoformat()
         for row in batch:
+            if runtime.stopping():
+                # Phase 5: each lookup is a network request, so a pass
+                # stops between rows at shutdown. The rest stay open.
+                break
             result['checked'] += 1
             try:
                 lookup = _as_lookup(fn(row))
@@ -1130,9 +1135,7 @@ def _as_int(value: bool | None) -> int | None:
 # Background evaluator
 # ---------------------------------------------------------------------------
 
-_EVALUATOR: dict[str, threading.Thread | None] = {'thread': None}
 _EVALUATOR_STOP = threading.Event()
-_EVALUATOR_START = Lock()
 EVALUATOR_THREAD_NAME = 'prediction-evaluator'
 
 
@@ -1144,44 +1147,31 @@ def _evaluator_loop(interval_seconds: float, initial_delay_seconds: float) -> No
             evaluate_expired_predictions()
         except Exception:  # noqa: BLE001 - keep the thread alive; the next tick retries
             log.exception('prediction evaluator pass failed')
+        runtime.REGISTRY.heartbeat(EVALUATOR_THREAD_NAME)
         if _EVALUATOR_STOP.wait(max(1.0, interval_seconds)):
             return
 
 
-def start_evaluator(interval_seconds: float = 900, *, initial_delay_seconds: float = 120) -> bool:
-    """Start the background evaluator unless it is already running. Returns whether it runs.
+def start_evaluator(
+    interval_seconds: float = 900, *, initial_delay_seconds: float = 120,
+) -> runtime.ServiceHandle:
+    """Start the background evaluator unless it is already running; returns its handle.
 
     One daemon thread named 'prediction-evaluator' waits
     `initial_delay_seconds` so startup traffic settles, then evaluates
-    one batch every `interval_seconds`. MRD_START_BACKGROUND=0 (the test
-    suite sets it) leaves it stopped. Phase 5 moves it into the
-    background-task registry.
+    one batch every `interval_seconds`. The lifespan starts it only when
+    MRD_START_BACKGROUND is on.
     """
-    if os.environ.get('MRD_START_BACKGROUND', '1').strip() == '0':
-        log.info('prediction evaluator not started: MRD_START_BACKGROUND=0')
-        return False
-    with _EVALUATOR_START:
-        thread = _EVALUATOR['thread']
-        if thread is not None and thread.is_alive():
-            return True
-        _EVALUATOR_STOP.clear()
-        thread = threading.Thread(
-            target=_evaluator_loop,
-            args=(float(interval_seconds), float(initial_delay_seconds)),
-            name=EVALUATOR_THREAD_NAME,
-            daemon=True,
-        )
-        _EVALUATOR['thread'] = thread
-        thread.start()
-    return True
+    return runtime.REGISTRY.start(
+        EVALUATOR_THREAD_NAME, _evaluator_loop,
+        args=(float(interval_seconds), float(initial_delay_seconds)),
+        stop_event=_EVALUATOR_STOP,
+    )
 
 
 def stop_evaluator(timeout: float = 5.0) -> None:
     """Ask the background evaluator to stop and wait up to `timeout` seconds for it."""
-    _EVALUATOR_STOP.set()
-    thread = _EVALUATOR['thread']
-    if thread is not None:
-        thread.join(timeout)
+    runtime.REGISTRY.stop(EVALUATOR_THREAD_NAME, timeout)
 
 
 # ---------------------------------------------------------------------------

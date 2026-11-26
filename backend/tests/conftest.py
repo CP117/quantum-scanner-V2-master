@@ -4,9 +4,9 @@
   ``import app...`` no matter where pytest is started from.  Existing
   per-file ``sys.path`` inserts are left alone.
 * Sets safe environment defaults before any ``app`` module is imported:
-  no automatic Cloudflare tunnel, no background threads (the second
-  flag is honored once the lifespan/registry work lands), and a
-  throwaway prediction-tracker database instead of data/.
+  no automatic Cloudflare tunnel, no background services (the app.main
+  lifespan honors MRD_START_BACKGROUND=0), and a throwaway
+  prediction-tracker database instead of data/.
 * Blocks outbound network access for unit tests.  Tests that need a
   running server are marked ``integration``; tests that need the real
   internet are marked ``network``.  Both are deselected by default

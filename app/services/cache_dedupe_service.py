@@ -30,6 +30,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from app.services import runtime
+
 log = logging.getLogger('app.cache_dedupe')
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent.parent
@@ -367,9 +369,11 @@ def run_full_dedupe(trigger: str = 'manual') -> dict[str, Any]:
     return results
 
 
-def start_startup_audit() -> None:
-    """Non-blocking startup validation pass."""
-    threading.Thread(
-        target=lambda: run_full_dedupe(trigger='startup_audit'),
-        name='cache-dedupe-startup', daemon=True,
-    ).start()
+STARTUP_AUDIT_THREAD_NAME = 'cache-dedupe-startup'
+
+
+def start_startup_audit() -> runtime.ServiceHandle:
+    """Non-blocking startup validation pass, on a registered one-shot thread."""
+    return runtime.REGISTRY.start(
+        STARTUP_AUDIT_THREAD_NAME, run_full_dedupe, kwargs={'trigger': 'startup_audit'},
+    )
