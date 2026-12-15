@@ -102,6 +102,22 @@ def test_a_close_long_after_the_expiry_does_not_count():
     assert tracker.close_from_history(eight_days, ROW, LATER) == CloseLookup(reason='no_close_near_expiry')
 
 
+def test_eval_gap_tunable_controls_both_give_up_limits(monkeypatch):
+    monkeypatch.setenv('MRD_EVAL_MAX_GAP_DAYS', '2')
+    expires = datetime.fromisoformat(ROW['expires_at'])
+    assert tracker.close_from_history(
+        _history(), ROW, expires + timedelta(days=1),
+    ) == CloseLookup(reason='no_close_yet', retry=True)
+    assert tracker.close_from_history(
+        _history(), ROW, expires + timedelta(days=2),
+    ) == CloseLookup(reason='no_close_after_expiry')
+    assert tracker.close_from_history(
+        _history((date(2026, 7, 22), 99.0)), ROW, LATER,
+    ) == CloseLookup(reason='no_close_near_expiry')
+    monkeypatch.setenv('MRD_EVAL_MAX_GAP_DAYS', '-1')
+    assert tracker.eval_max_gap_days() == 7
+
+
 def test_a_session_still_in_progress_means_retry():
     history = _history((date(2026, 7, 20), 102.0))
     before = datetime(2026, 7, 20, 18, 59, tzinfo=NY)

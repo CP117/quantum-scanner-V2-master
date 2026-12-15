@@ -744,12 +744,17 @@ def accuracy_stats(market: str | None = None, source: str | None = None) -> dict
 
 # A crypto day (UTC) is final an hour after midnight.
 CRYPTO_CLOSE_GRACE = timedelta(hours=1)
-# How long after expiry a missing close is still worth waiting for, and
-# how far after the expiry date a close may fall and still count.
-NO_CLOSE_GIVE_UP = timedelta(days=7)
-MAX_CLOSE_GAP_DAYS = 7
-
 HISTORY_URL = 'https://query1.finance.yahoo.com/v8/finance/chart/{symbol}'
+
+
+def eval_max_gap_days() -> int:
+    """Shared wait and session-gap limit for missing prediction closes."""
+    raw = os.environ.get('MRD_EVAL_MAX_GAP_DAYS', '7').strip()
+    try:
+        days = int(raw)
+    except ValueError:
+        return 7
+    return days if days >= 0 else 7
 
 
 def close_final_hour_ny() -> int:
@@ -813,7 +818,7 @@ def close_from_history(history: dict, row: dict, now: datetime) -> CloseLookup:
     The first bar dated on or after the expiry date is used. A bar from
     a session that is not final yet means retry. No bar at all means
     retry for NO_CLOSE_GIVE_UP after the expiry, then unresolved. A
-    first bar more than MAX_CLOSE_GAP_DAYS after the expiry date
+    first bar more than MRD_EVAL_MAX_GAP_DAYS after the expiry date
     (a halt or delisting) is unresolved.
     """
     market = row.get('market')
@@ -826,11 +831,11 @@ def close_from_history(history: dict, row: dict, now: datetime) -> CloseLookup:
         if day is not None and day >= target and quote_math.price(close) is not None
     )
     if not bars:
-        if now - expires < NO_CLOSE_GIVE_UP:
+        if now - expires < timedelta(days=eval_max_gap_days()):
             return CloseLookup(reason='no_close_yet', retry=True)
         return CloseLookup(reason='no_close_after_expiry')
     session, close = bars[0]
-    if (session - target).days > MAX_CLOSE_GAP_DAYS:
+    if (session - target).days > eval_max_gap_days():
         return CloseLookup(reason='no_close_near_expiry')
     if not session_is_final(session, market, now):
         return CloseLookup(reason='session_not_closed', retry=True)
