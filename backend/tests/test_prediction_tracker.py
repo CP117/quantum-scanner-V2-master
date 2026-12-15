@@ -250,17 +250,29 @@ def test_migration_upgrades_old_databases_and_runs_twice(db, schema):
             conn.execute("UPDATE saved_predictions SET directional_hit = 1 WHERE id = 'c'")
 
     tracker.init_db()
+    with sqlite3.connect(db) as conn:
+        migrated_once = conn.execute(
+            'SELECT id, status, direction, direction_source, sample_origin FROM saved_predictions ORDER BY id'
+        ).fetchall()
     tracker.init_db()
+    with sqlite3.connect(db) as conn:
+        migrated_twice = conn.execute(
+            'SELECT id, status, direction, direction_source, sample_origin FROM saved_predictions ORDER BY id'
+        ).fetchall()
+    assert migrated_twice == migrated_once
 
     needed = {name for name, _ in tracker._ADDED_COLUMNS}
     assert needed <= _columns(db)
     with sqlite3.connect(db) as conn:
-        got = dict((r[0], (r[1], r[2])) for r in conn.execute(
-            'SELECT id, status, directional_hit FROM saved_predictions'))
+        got = dict((r[0], (r[1], r[2], r[3], r[4])) for r in conn.execute(
+            'SELECT id, status, directional_hit, direction, direction_source FROM saved_predictions'))
         indexes = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'index'")}
     assert got == {
-        'a': ('evaluated', 1), 'b': ('evaluated', 0), 'c': ('evaluated', None),
-        'd': ('open', None), 'e': ('open', None),
+        'a': ('evaluated', 1, 'bull', 'composite_legacy'),
+        'b': ('evaluated', 0, 'bear', 'composite_legacy'),
+        'c': ('evaluated', None, 'neutral', 'composite_legacy'),
+        'd': ('open', None, 'bull', 'composite_legacy'),
+        'e': ('open', None, 'bear', 'composite_legacy'),
     }
     assert 'idx_status_expires' in indexes
     assert len(tracker.list_predictions()) == 5
@@ -286,6 +298,14 @@ def test_maintenance_prunes_the_tracker_database(db, clock, monkeypatch, tmp_pat
 def test_a_fresh_database_has_every_column(db):
     tracker.init_db()
     assert {name for name, _ in tracker._ADDED_COLUMNS} | set(tracker.LIST_COLUMNS) <= _columns(db)
+
+
+def test_new_saves_use_price_model_direction_source(db):
+    saved = _save(direction='Bearish', full_payload={'direction': 'Bearish', 'composite_direction': 'Bullish'})
+    assert saved['direction'] == 'bear'
+    assert saved['direction_source'] == 'price_model'
+    row = tracker.list_predictions()[0]
+    assert (row['direction'], row['direction_source']) == ('bear', 'price_model')
 
 
 # ---------------------------------------------------------------------------
@@ -384,7 +404,7 @@ def test_routes_save_list_accuracy_delete(client):
                'direction': 'Bullish', 'confidence': 41.2, 'forward_days': 10}
     body = {  # what app.js savePrediction() posts
         'symbol': payload['symbol'], 'market': 'stocks', 'anchor_price': payload['current_price'],
-        'target_price': payload['target_price'], 'direction': 'bull',
+        'target_price': payload['target_price'], 'direction': payload['direction'],
         'confidence_pct': payload['confidence'], 'forward_days': payload['forward_days'],
         'notes': 'from the detail panel', 'full_payload': payload,
     }
@@ -392,6 +412,7 @@ def test_routes_save_list_accuracy_delete(client):
     assert res.status_code == 200, res.text
     saved = res.json()
     assert (saved['symbol'], saved['source'], saved['status']) == ('AAPL', 'user', 'open')
+    assert (saved['direction'], saved['direction_source']) == ('bull', 'price_model')
 
     listing = client.get('/api/predictions/list').json()
     assert set(listing) == {'rows', 'total', 'filters'}

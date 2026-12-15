@@ -153,6 +153,8 @@ _CREATE_TABLE = '''
       magnitude_hit INTEGER,
       unresolved_reason TEXT,
       resolved_at TEXT,
+      direction_source TEXT,
+      sample_origin TEXT,
       UNIQUE(symbol, anchor_price, created_at)
     )
 '''
@@ -169,6 +171,8 @@ _ADDED_COLUMNS: tuple[tuple[str, str], ...] = (
     ('magnitude_hit', 'INTEGER'),
     ('unresolved_reason', 'TEXT'),
     ('resolved_at', 'TEXT'),
+    ('direction_source', 'TEXT'),
+    ('sample_origin', 'TEXT'),
 )
 
 _INDEXES = (
@@ -200,6 +204,10 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
     for name, kind in _ADDED_COLUMNS:
         if name not in present:
             conn.execute(f'ALTER TABLE saved_predictions ADD COLUMN {name} {kind}')
+    conn.execute(
+        "UPDATE saved_predictions SET direction_source = 'composite_legacy' "
+        "WHERE direction_source IS NULL OR TRIM(direction_source) = ''"
+    )
     for statement in _INDEXES:
         conn.execute(statement)
     legacy = conn.execute(
@@ -323,6 +331,16 @@ def magnitude_hit(error: Any, tolerance_pct: float | None = None) -> bool | None
     return abs(value) <= tol
 
 
+def _normalize_direction(value: Any) -> str:
+    """Map the price-model direction label to the tracker's canonical direction."""
+    label = str(value or '').strip().lower()
+    if label in ('bull', 'bullish', 'up'):
+        return 'bull'
+    if label in ('bear', 'bearish', 'down'):
+        return 'bear'
+    return 'neutral'
+
+
 def score_prediction(
     row: dict[str, Any],
     actual_close: Any,
@@ -386,8 +404,10 @@ def save_prediction(payload: dict[str, Any]) -> dict[str, Any]:
         log.debug('prediction_tracker: derived target_price=%.2f from anchor=%.2f direction=%s',
                   target, anchor, direction)
 
-    direction = (payload.get('direction') or '').lower()
-    if direction not in DIRECTIONS:
+    raw_direction = (payload.get('direction') or '').lower()
+    if raw_direction in ('bull', 'bullish', 'up', 'bear', 'bearish', 'down', 'neutral'):
+        direction = _normalize_direction(raw_direction)
+    else:
         # Derive from sign of (target - anchor) if not explicit.
         delta = target - anchor
         direction = 'bull' if delta > 0 else ('bear' if delta < 0 else 'neutral')
@@ -417,6 +437,9 @@ def save_prediction(payload: dict[str, Any]) -> dict[str, Any]:
     source = (payload.get('source') or 'user').strip().lower()
     if source not in SOURCES:
         source = 'user'
+    sample_origin = payload.get('sample_origin')
+    if sample_origin not in ('ranked', 'random_slice'):
+        sample_origin = None
 
     try:
         with _db() as c:
@@ -424,12 +447,12 @@ def save_prediction(payload: dict[str, Any]) -> dict[str, Any]:
                 INSERT INTO saved_predictions
                   (id, symbol, market, anchor_price, target_price, direction,
                    confidence_pct, forward_days, expires_at, notes,
-                   created_at, full_payload, status, source)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?)
+                   created_at, full_payload, status, source, direction_source, sample_origin)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, 'price_model', ?)
             ''', (
                 pred_id, sym, market, anchor, target, direction,
                 confidence_pct, forward_days, expires_dt.isoformat(), notes,
-                created_at.isoformat(), full_payload_json, source,
+                created_at.isoformat(), full_payload_json, source, sample_origin,
             ))
     except sqlite3.IntegrityError as exc:
         # Nothing was stored, so do not hand back a row that looks saved.
@@ -453,6 +476,8 @@ def save_prediction(payload: dict[str, Any]) -> dict[str, Any]:
         'created_at': created_at.isoformat(),
         'status': 'open',
         'source': source,
+        'direction_source': 'price_model',
+        'sample_origin': sample_origin,
     }
 
 
@@ -468,6 +493,7 @@ LIST_COLUMNS = (
     'created_at', 'expires_at', 'evaluated_at', 'actual_close',
     'actual_close_date', 'actual_return_pct', 'error_pct',
     'directional_hit', 'magnitude_hit', 'unresolved_reason',
+    'direction_source', 'sample_origin',
 )
 
 
@@ -1102,13 +1128,8 @@ def stop_evaluator(timeout: float = 5.0) -> None:
 # ---------------------------------------------------------------------------
 
 def _direction_from_prediction(pred: dict) -> str:
-    """bull, bear or neutral from predict_price's composite_direction (Bullish, Bearish, Neutral)."""
-    label = str(pred.get('composite_direction') or '').strip().lower()
-    if 'bull' in label:
-        return 'bull'
-    if 'bear' in label:
-        return 'bear'
-    return 'neutral'
+    """The tracker's canonical direction from predict_price's own label."""
+    return _normalize_direction(pred.get('direction'))
 
 
 def auto_log_scan_predictions(

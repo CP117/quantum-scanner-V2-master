@@ -117,7 +117,7 @@ def test_logs_a_prediction_for_each_complete_symbol(db, snapshot, predictor):
     assert (aapl_row['symbol'], aapl_row['anchor_price'], aapl_row['target_price'],
             aapl_row['direction'], aapl_row['confidence_pct']) == ('AAPL', 100.0, 104.0, 'bull', 42.5)
     assert (msft_row['symbol'], msft_row['anchor_price'], msft_row['target_price'],
-            msft_row['direction'], msft_row['confidence_pct']) == ('MSFT', 410.5, 401.25, 'bear', 37.0)
+            msft_row['direction'], msft_row['confidence_pct']) == ('MSFT', 410.5, 401.25, 'bull', 37.0)
     for row in (aapl_row, msft_row):
         assert (row['market'], row['source'], row['status'], row['forward_days']) == ('stocks', 'auto_scan', 'open', 10)
         assert row['created_at'] == T0.isoformat()
@@ -125,17 +125,21 @@ def test_logs_a_prediction_for_each_complete_symbol(db, snapshot, predictor):
     assert json.loads(msft_row['full_payload']) == msft
 
 
-@pytest.mark.parametrize('composite, direction', [
-    ('Bullish', 'bull'), ('Bearish', 'bear'), ('Neutral', 'neutral'), (None, 'neutral'), ('', 'neutral'),
+@pytest.mark.parametrize('price_direction, composite, direction', [
+    ('Bullish', 'Bearish', 'bull'), ('Bearish', 'Bullish', 'bear'),
+    ('Neutral', 'Bullish', 'neutral'),
 ])
-def test_direction_comes_from_the_composite_direction(db, snapshot, predictor, composite, direction):
-    """July's rows stored the composite direction, so new rows stay comparable with them."""
+def test_direction_comes_from_the_price_model_and_keeps_composite_in_payload(
+        db, snapshot, predictor, price_direction, composite, direction):
     snapshot.rows[('AA', 'stocks')] = _complete_row('AA')
-    # The price model calls the move Neutral (the target equals the anchor), the blend leans one way.
-    predictor.results['AA'] = _prediction('AA', current=50.0, target=50.0, composite=composite)
+    predictor.results['AA'] = _prediction(
+        'AA', current=50.0, target=50.0, direction=price_direction, composite=composite,
+    )
 
     assert tracker.auto_log_scan_predictions(['AA'])['logged'] == 1
-    assert _rows(db)[0]['direction'] == direction
+    row = _rows(db)[0]
+    assert (row['direction'], row['direction_source']) == (direction, 'price_model')
+    assert json.loads(row['full_payload'])['composite_direction'] == composite
 
 
 def test_crypto_predictions_are_logged_for_the_crypto_market(db, snapshot, predictor):
@@ -342,8 +346,10 @@ def test_a_complete_row_is_predicted_from_the_snapshot_without_a_fetch(db, snaps
     assert fetches == []
     row = _rows(db)[0]
     assert row['anchor_price'] == 231.5
-    assert row['direction'] == 'bull'
-    assert json.loads(row['full_payload'])['current_price'] == 231.5
+    prediction = json.loads(row['full_payload'])
+    assert row['direction'] == tracker._direction_from_prediction(prediction)
+    assert row['direction_source'] == 'price_model'
+    assert prediction['current_price'] == 231.5
 
 
 # ---------------------------------------------------------------------------
