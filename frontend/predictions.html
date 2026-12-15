@@ -84,7 +84,9 @@
       looks up the official close of the first trading day on or after each
       expired prediction's expiry date and scores direction (bull above the
       anchor, bear below it) and magnitude (close within the tolerance of the
-      target). Flat calls only mean the price stayed quiet. The page refreshes every 60s.
+      target). Accuracy separates legacy composite directions from new
+      price-model rows. Flat calls only mean the price stayed quiet. The page
+      refreshes every 60s.
     </p>
 
     <div id="sourceCompare" class="source-compare" data-testid="source-compare">
@@ -112,7 +114,7 @@
         <option value="unresolved">Unresolved</option>
       </select>
       <label class="muted" style="font-size:.85rem">Source</label>
-      <select id="filterSource" data-testid="filter-source" title="Auto (scanner) = each fully scored symbol, logged automatically with no human picking favorites -- the fairer accuracy read. My saved picks = whatever you've manually clicked Save on, which skews toward forecasts that already looked good.">
+      <select id="filterSource" data-testid="filter-source" title="Auto includes ranked rows and a separate random-slice baseline. My saved picks are manually selected.">
         <option value="">All (blended)</option>
         <option value="auto_scan">Auto (scanner)</option>
         <option value="user">My saved picks -- biased sample</option>

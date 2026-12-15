@@ -18,10 +18,9 @@ _status = {
     'warmed_symbols': 0,
     'last_batch': 0,
     'market': 'stocks',
-    # The counts from the last auto_log_scan_predictions() call, or
-    # {'error': ...} when it raised. This loop walks the whole universe
-    # on a timer with no user involvement, so the 'auto_scan' rows it
-    # logs are the unbiased sample; manual saves are selection-biased.
+    # Counts from the last auto_log_scan_predictions() call, or
+    # {'error': ...} when it raised. The random slice is the unbiased
+    # baseline; ranked rows and manual saves are separate samples.
     'last_auto_log': None,
 }
 _thread = None
@@ -31,18 +30,20 @@ _stop = threading.Event()
 _last_auto_log_error: list[str | None] = [None]
 
 
-def _auto_log(rows, batch, market):
+def _auto_log(rows, batch, market, random_slice_symbols=None):
     """Log scanner predictions for the batch; a failure is recorded, never raised.
 
     auto_log_scan_predictions saves at most
     settings.auto_log_predictions_max_new_per_cycle rows per tick, and only
-    for fully scored symbols, so predict_price reads the snapshot mirror.
+    for fully scored symbols. Random-slice symbols are promoted to full
+    depth by the scoring pipeline before logging.
     A new error is logged as a warning, a repeat at debug level.
     """
     try:
         from app.services.prediction_tracker_service import auto_log_scan_predictions
-        symbols = [r.get('symbol') for r in rows if r.get('symbol')]
-        _status['last_auto_log'] = auto_log_scan_predictions(symbols, market=market)
+        _status['last_auto_log'] = auto_log_scan_predictions(
+            rows, market=market, random_slice_symbols=random_slice_symbols,
+        )
         _last_auto_log_error[0] = None
     except Exception as exc:  # noqa: BLE001 - the warmer must keep warming
         text = f'{type(exc).__name__}: {exc}'
@@ -65,11 +66,15 @@ def _loop():
             last_market = market
         rows = get_batch_slice(batch, settings.batch_size, market)
         try:
-            score_symbol_rows(rows)
+            random_slice_symbols = []
+            if settings.auto_log_predictions_enabled:
+                from app.services.prediction_tracker_service import select_random_slice_symbols
+                random_slice_symbols = select_random_slice_symbols(rows)
+            score_symbol_rows(rows, force_full_symbols=random_slice_symbols)
             _status['warmed_symbols'] += len(rows)
             _status['last_cycle_utc'] = utcnow_iso()
             _status['last_batch'] = batch
-            _auto_log(rows, batch, market)
+            _auto_log(rows, batch, market, random_slice_symbols)
         except Exception:
             _status['last_cycle_utc'] = utcnow_iso()
             _status['last_batch'] = batch

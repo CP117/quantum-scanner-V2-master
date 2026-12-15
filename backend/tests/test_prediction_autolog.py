@@ -9,6 +9,7 @@ from __future__ import annotations
 import inspect
 import json
 import logging
+import random
 import sqlite3
 from datetime import datetime, timedelta, timezone
 
@@ -110,8 +111,8 @@ def test_logs_a_prediction_for_each_complete_symbol(db, snapshot, predictor):
 
     result = tracker.auto_log_scan_predictions(['aapl', {'symbol': 'MSFT'}], market='stocks')
 
-    assert result == {'enabled': True, 'logged': 2, 'already_open': 0, 'incomplete': 0,
-                      'unavailable': 0, 'failed': 0}
+    assert result == {'enabled': True, 'logged': 2, 'random_slice': 0, 'excluded_type': 0,
+                      'already_open': 0, 'incomplete': 0, 'unavailable': 0, 'failed': 0}
     assert predictor.calls == [('AAPL', 10, 'stocks'), ('MSFT', 10, 'stocks')]
     aapl_row, msft_row = _rows(db)
     assert (aapl_row['symbol'], aapl_row['anchor_price'], aapl_row['target_price'],
@@ -122,7 +123,7 @@ def test_logs_a_prediction_for_each_complete_symbol(db, snapshot, predictor):
         assert (row['market'], row['source'], row['status'], row['forward_days']) == ('stocks', 'auto_scan', 'open', 10)
         assert row['created_at'] == T0.isoformat()
         assert row['expires_at'] == (T0 + timedelta(days=10)).isoformat()
-    assert json.loads(msft_row['full_payload']) == msft
+    assert json.loads(msft_row['full_payload']) == {**msft, 'sample_origin': 'ranked'}
 
 
 @pytest.mark.parametrize('price_direction, composite, direction', [
@@ -273,8 +274,8 @@ def test_duplicates_and_blank_symbols_are_ignored(db, snapshot, predictor):
 
     result = tracker.auto_log_scan_predictions(['AAPL', 'aapl', '', None, {'symbol': ' aapl '}, {}])
 
-    assert result == {'enabled': True, 'logged': 1, 'already_open': 0, 'incomplete': 0,
-                      'unavailable': 0, 'failed': 0}
+    assert result == {'enabled': True, 'logged': 1, 'random_slice': 0, 'excluded_type': 0,
+                      'already_open': 0, 'incomplete': 0, 'unavailable': 0, 'failed': 0}
     assert snapshot.calls == [('AAPL', 'stocks')]
     assert predictor.calls == [('AAPL', 10, 'stocks')]
 
@@ -293,6 +294,71 @@ def test_at_most_max_new_predictions_are_logged_per_call(db, snapshot, predictor
     assert tracker.auto_log_scan_predictions(symbols, max_new=1)['logged'] == 1
     assert [r['symbol'] for r in _rows(db)] == ['S0', 'S1', 'S2']
     assert tracker.auto_log_scan_predictions(symbols, max_new=0)['logged'] == 0
+
+
+def test_random_slice_size_is_seedable_and_rows_are_tagged(db, snapshot, predictor, monkeypatch):
+    symbols = [f'SYM{i}' for i in range(20)]
+    for sym in symbols:
+        snapshot.rows[(sym, 'stocks')] = _complete_row(sym)
+    monkeypatch.setenv('MRD_AUTOLOG_RANDOM_SLICE_PCT', '10')
+
+    slice_a = tracker.select_random_slice_symbols(symbols, rng=random.Random(23))
+    slice_b = tracker.select_random_slice_symbols(symbols, rng=random.Random(23))
+    assert len(slice_a) == 2
+    assert slice_a == slice_b
+
+    result = tracker.auto_log_scan_predictions(
+        symbols, max_new=20, random_slice_symbols=slice_a,
+    )
+    saved = _rows(db)
+    assert (result['logged'], result['random_slice']) == (20, 2)
+    assert sum(row['sample_origin'] == 'random_slice' for row in saved) == 2
+    assert sum(row['sample_origin'] == 'ranked' for row in saved) == 18
+    for row in saved:
+        assert json.loads(row['full_payload'])['sample_origin'] == row['sample_origin']
+    assert tracker.accuracy_stats()['by_sample_origin']['random_slice']['total_saved'] == 2
+
+
+def test_random_slice_respects_the_new_row_cap(db, snapshot, predictor, monkeypatch):
+    symbols = [f'CAP{i}' for i in range(20)]
+    for sym in symbols:
+        snapshot.rows[(sym, 'stocks')] = _complete_row(sym)
+    monkeypatch.setenv('MRD_AUTOLOG_RANDOM_SLICE_PCT', '10')
+    chosen = tracker.select_random_slice_symbols(symbols, rng=random.Random(9))
+
+    result = tracker.auto_log_scan_predictions(
+        symbols, max_new=1, random_slice_symbols=chosen,
+    )
+
+    assert (result['logged'], result['random_slice']) == (1, 1)
+    assert len(_rows(db)) == 1
+    assert _rows(db)[0]['sample_origin'] == 'random_slice'
+
+
+def test_warrants_rights_and_units_are_excluded(db, snapshot, predictor):
+    snapshot.rows[('GOOD', 'stocks')] = _complete_row('GOOD')
+
+    result = tracker.auto_log_scan_predictions([
+        {'symbol': 'BADW'}, {'symbol': 'BAD-R', 'name': 'Example Rights'},
+        {'symbol': 'UNIT', 'name': 'Example Unit'}, 'GOOD',
+    ])
+
+    assert (result['logged'], result['excluded_type']) == (1, 3)
+    assert [row['symbol'] for row in _rows(db)] == ['GOOD']
+    assert predictor.calls == [('GOOD', 10, 'stocks')]
+
+
+def test_random_slice_never_logs_an_incomplete_row(db, snapshot, predictor):
+    snapshot.rows[('CHEAP', 'stocks')] = _complete_row('CHEAP', state='preview')
+    snapshot.rows[('FULL', 'stocks')] = _complete_row('FULL')
+
+    result = tracker.auto_log_scan_predictions(
+        ['CHEAP', 'FULL'], random_slice_symbols=['CHEAP', 'FULL'],
+    )
+
+    assert (result['logged'], result['random_slice'], result['incomplete']) == (1, 1, 1)
+    assert [row['symbol'] for row in _rows(db)] == ['FULL']
+    assert _rows(db)[0]['sample_origin'] == 'random_slice'
 
 
 def test_forward_days_come_from_the_settings(db, snapshot, predictor, monkeypatch):
@@ -377,8 +443,10 @@ def test_the_warmer_logs_with_the_settings_and_stores_the_counts(db, snapshot, p
 
     warmer_service._auto_log([{'symbol': 'AAPL'}, {'name': 'no symbol'}, {'symbol': 'ETH'}], 3, 'crypto')
 
-    assert warmer_state['last_auto_log'] == {'enabled': True, 'logged': 1, 'already_open': 0,
-                                             'incomplete': 0, 'unavailable': 0, 'failed': 0}
+    assert warmer_state['last_auto_log'] == {
+        'enabled': True, 'logged': 1, 'random_slice': 0, 'excluded_type': 0,
+        'already_open': 0, 'incomplete': 0, 'unavailable': 0, 'failed': 0,
+    }
     assert predictor.calls == [('AAPL', 7, 'crypto')]
 
 
@@ -392,27 +460,31 @@ def test_the_warmer_loop_logs_after_scoring_a_batch(monkeypatch):
     monkeypatch.setattr(warmer_service, 'get_total_batches', lambda size, market: 4)
     monkeypatch.setattr(warmer_service, 'get_batch_slice', lambda batch, size, market: [{'symbol': 'BTC'}])
     monkeypatch.setattr(settings, 'warmer_interval_seconds', 0)
+    monkeypatch.setenv('MRD_AUTOLOG_RANDOM_SLICE_PCT', '100')
 
-    def score(rows):
-        calls.append(('score', rows))
+    def score(rows, force_full_symbols=()):
+        calls.append(('score', rows, force_full_symbols))
         if len(calls) > 2:  # the loop never logged; stop instead of spinning
             stop.set()
 
     monkeypatch.setattr(warmer_service, 'score_symbol_rows', score)
 
-    def auto_log(rows, batch, market):
-        calls.append(('log', rows, batch, market))
+    def auto_log(rows, batch, market, random_slice_symbols=None):
+        calls.append(('log', rows, batch, market, random_slice_symbols))
         stop.set()
 
     monkeypatch.setattr(warmer_service, '_auto_log', auto_log)
 
     warmer_service._loop()
 
-    assert calls == [('score', [{'symbol': 'BTC'}]), ('log', [{'symbol': 'BTC'}], 0, 'crypto')]
+    assert calls == [
+        ('score', [{'symbol': 'BTC'}], ['BTC']),
+        ('log', [{'symbol': 'BTC'}], 0, 'crypto', ['BTC']),
+    ]
 
 
 def test_a_warmer_failure_is_recorded_and_warned_about_once(warmer_state, monkeypatch, caplog):
-    def broken(symbols, market='stocks', forward_days=None, max_new=None):
+    def broken(symbols, market='stocks', forward_days=None, max_new=None, **kwargs):
         raise sqlite3.OperationalError('database is locked')
 
     monkeypatch.setattr(tracker, 'auto_log_scan_predictions', broken)
@@ -431,11 +503,11 @@ def test_the_warning_returns_after_a_success(db, snapshot, predictor, warmer_sta
     real = tracker.auto_log_scan_predictions
     outcomes = iter([RuntimeError('boom'), None, RuntimeError('boom')])
 
-    def flaky(symbols, market='stocks', forward_days=None, max_new=None):
+    def flaky(symbols, market='stocks', forward_days=None, max_new=None, **kwargs):
         outcome = next(outcomes)
         if outcome is not None:
             raise outcome
-        return real(symbols, market=market)
+        return real(symbols, market=market, **kwargs)
 
     monkeypatch.setattr(tracker, 'auto_log_scan_predictions', flaky)
 
@@ -453,7 +525,10 @@ def test_system_status_shows_the_last_auto_log(warmer_state, monkeypatch):
     app = FastAPI()
     app.include_router(status_route.router)
     client = TestClient(app)
-    counts = {'enabled': True, 'logged': 3, 'already_open': 12, 'incomplete': 10, 'unavailable': 0, 'failed': 0}
+    counts = {
+        'enabled': True, 'logged': 3, 'random_slice': 1, 'excluded_type': 2,
+        'already_open': 12, 'incomplete': 10, 'unavailable': 0, 'failed': 0,
+    }
     monkeypatch.setitem(warmer_state, 'market', 'crypto')
     monkeypatch.setitem(warmer_state, 'last_auto_log', counts)
 

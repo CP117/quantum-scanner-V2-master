@@ -55,6 +55,8 @@ import json
 import logging
 import math
 import os
+import random
+import re
 import sqlite3
 import statistics
 import threading
@@ -1191,19 +1193,56 @@ def _direction_from_prediction(pred: dict) -> str:
     return _normalize_direction(pred.get('direction'))
 
 
+def auto_log_random_slice_pct() -> float:
+    """Percent of warmer-batch symbols to sample regardless of rank."""
+    raw = os.environ.get('MRD_AUTOLOG_RANDOM_SLICE_PCT', '10').strip()
+    try:
+        value = float(raw)
+    except ValueError:
+        return 10.0
+    return value if math.isfinite(value) and 0 <= value <= 100 else 10.0
+
+
+def _excluded_instrument(symbol: str, name: str | None = None) -> bool:
+    from app.services.options_chain_service import _no_options_suffix
+
+    return _no_options_suffix(symbol) or bool(
+        re.search(r'\b(?:warrants?|rights?|units?)\b', str(name or ''), re.IGNORECASE)
+    )
+
+
+def select_random_slice_symbols(
+    symbols: Iterable[Any],
+    rng: random.Random | None = None,
+) -> list[str]:
+    """Choose a reproducible-capable random subset from a warmer batch."""
+    eligible: list[str] = []
+    for item in symbols or ():
+        raw = item.get('symbol') if isinstance(item, dict) else item
+        sym = str(raw or '').strip().upper()
+        name = item.get('name') if isinstance(item, dict) else None
+        if sym and sym not in eligible and not _excluded_instrument(sym, name):
+            eligible.append(sym)
+    size = int(round(len(eligible) * auto_log_random_slice_pct() / 100.0))
+    chooser = rng or random
+    return chooser.sample(eligible, min(size, len(eligible)))
+
+
 def auto_log_scan_predictions(
     symbols: Iterable[Any],
     market: str = 'stocks',
     forward_days: int | None = None,
     max_new: int | None = None,
+    *,
+    random_slice_symbols: Iterable[str] | None = None,
+    rng: random.Random | None = None,
 ) -> dict[str, Any]:
     """Log scanner predictions (source 'auto_scan') for fully scored symbols.
 
     The warmer loop calls this after each batch with the batch's symbols
-    (strings, or rows with a 'symbol' key). It walks the whole universe
-    with no human choice involved, so these rows are the unbiased sample
-    that accuracy_stats reports under by_source.auto_scan; manual saves
-    are selection-biased.
+    (strings, or rows with a 'symbol' key). Ranked full-depth rows are
+    tracked separately from the random slice, which is the unbiased
+    baseline; manual saves are selection-biased.
 
     A symbol is skipped while an auto_scan prediction for it in that market
     is still running (open and not yet expired), so each symbol has one
@@ -1218,35 +1257,48 @@ def auto_log_scan_predictions(
     most `max_new` predictions are saved per call.
 
     Each row stores predict_price's current_price as the anchor, its
-    target_price and confidence, and the composite direction (Bullish,
-    Bearish or Neutral become bull, bear or neutral), with the whole
-    prediction in full_payload. forward_days and max_new default to
+    target_price, confidence and direction, with the whole prediction
+    and sample origin in full_payload. forward_days and max_new default to
     settings.auto_log_predictions_forward_days and
     settings.auto_log_predictions_max_new_per_cycle, and
     settings.auto_log_predictions_enabled turns logging off.
 
-    Returns counts: logged, already_open, incomplete, unavailable and
-    failed, plus enabled.
+    Returns counts including logged, random_slice, excluded_type,
+    already_open, incomplete, unavailable and failed, plus enabled.
     """
     from app.config import settings
 
     counts: dict[str, Any] = {
         'enabled': bool(settings.auto_log_predictions_enabled),
-        'logged': 0, 'already_open': 0, 'incomplete': 0, 'unavailable': 0, 'failed': 0,
+        'logged': 0, 'random_slice': 0, 'excluded_type': 0,
+        'already_open': 0, 'incomplete': 0, 'unavailable': 0, 'failed': 0,
     }
     if not counts['enabled']:
         return counts
     mkt = 'crypto' if str(market or '').strip().lower() == 'crypto' else 'stocks'
     days = int(settings.auto_log_predictions_forward_days if forward_days is None else forward_days)
     limit = int(settings.auto_log_predictions_max_new_per_cycle if max_new is None else max_new)
-    wanted: list[str] = []
+    wanted: list[tuple[str, str | None]] = []
+    seen: set[str] = set()
     for item in symbols or ():
         raw = item.get('symbol') if isinstance(item, dict) else item
         sym = str(raw or '').strip().upper()
-        if sym and sym not in wanted:
-            wanted.append(sym)
+        name = item.get('name') if isinstance(item, dict) else None
+        if sym and sym not in seen:
+            seen.add(sym)
+            if _excluded_instrument(sym, name):
+                counts['excluded_type'] += 1
+            else:
+                wanted.append((sym, str(name) if name else None))
     if limit <= 0 or days <= 0 or not wanted:
         return counts
+
+    random_candidates = list(random_slice_symbols) if random_slice_symbols is not None else (
+        select_random_slice_symbols(
+            [{'symbol': sym, 'name': name} for sym, name in wanted], rng=rng,
+        )
+    )
+    random_set = {str(sym).strip().upper() for sym in random_candidates}
 
     with _db() as c:
         running = {r[0] for r in c.execute(
@@ -1258,13 +1310,22 @@ def auto_log_scan_predictions(
     from app.services.price_prediction_service import predict_price
     from app.services.snapshot_store import lookup_snapshot_row
 
-    for sym in wanted:
+    ordered = (
+        [(sym, name) for sym, name in wanted if sym in random_set]
+        + [(sym, name) for sym, name in wanted if sym not in random_set]
+    )
+    for sym, name in ordered:
         if counts['logged'] >= limit:
             break
         if sym in running:
             counts['already_open'] += 1
             continue
-        incomplete, _reason = _snapshot_is_incomplete(lookup_snapshot_row(sym, mkt))
+        snap_row = lookup_snapshot_row(sym, mkt)
+        snapshot_name = snap_row.get('name') if isinstance(snap_row, dict) else None
+        if _excluded_instrument(sym, name or snapshot_name):
+            counts['excluded_type'] += 1
+            continue
+        incomplete, _reason = _snapshot_is_incomplete(snap_row)
         if incomplete:
             counts['incomplete'] += 1
             continue
@@ -1279,6 +1340,9 @@ def auto_log_scan_predictions(
         if not isinstance(pred, dict) or pred.get('status') != 'ok' or anchor is None or target is None:
             counts['unavailable'] += 1
             continue
+        origin = 'random_slice' if sym in random_set else 'ranked'
+        full_payload = dict(pred)
+        full_payload['sample_origin'] = origin
         try:
             save_prediction({
                 'symbol': sym,
@@ -1288,14 +1352,17 @@ def auto_log_scan_predictions(
                 'direction': _direction_from_prediction(pred),
                 'confidence_pct': quote_math.amount(pred.get('confidence')),
                 'forward_days': days,
-                'full_payload': pred,
+                'full_payload': full_payload,
                 'source': 'auto_scan',
+                'sample_origin': origin,
             })
         except (ValueError, RuntimeError) as exc:
             log.warning('prediction tracker: could not log %s: %s', sym, exc)
             counts['failed'] += 1
             continue
         counts['logged'] += 1
+        if origin == 'random_slice':
+            counts['random_slice'] += 1
     if counts['logged']:
         log.info('prediction tracker: logged %d scanner predictions (%s)', counts['logged'], mkt)
     return counts

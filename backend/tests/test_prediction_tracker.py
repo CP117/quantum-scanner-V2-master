@@ -478,6 +478,8 @@ def test_page_labels_match_the_rules():
     assert 'inside 95% band' not in PREDICTIONS_JS
     assert "'|actual - target| / target'" in PREDICTIONS_JS
     assert 'a.magnitude_tolerance_pct' in PREDICTIONS_JS
+    assert 'Unbiased baseline (random slice)' in PREDICTIONS_JS
+    assert 'Ranked scanner sample' in PREDICTIONS_JS
     tracker_html = (REPO_ROOT / 'frontend' / 'predictions.html').read_text(encoding='utf-8')
     assert 'Flat calls only mean the price stayed quiet.' in tracker_html
 
