@@ -147,6 +147,14 @@
       { label: 'Magnitude accuracy',
         value: a.magnitude_accuracy_pct != null ? `${a.magnitude_accuracy_pct}%` : '\u2014',
         sub: `within \u00b1${a.magnitude_tolerance_pct ?? 2}% of target`, cls: 'blue'  },
+      { label: 'Flat-call magnitude',
+        value: a.magnitude_flat && a.magnitude_flat.accuracy_pct != null
+          ? `${a.magnitude_flat.accuracy_pct}%` : '\u2014',
+        sub: `${a.magnitude_flat ? a.magnitude_flat.count : 0} evaluated`, cls: 'blue' },
+      { label: 'Moving-call magnitude',
+        value: a.magnitude_moving && a.magnitude_moving.accuracy_pct != null
+          ? `${a.magnitude_moving.accuracy_pct}%` : '\u2014',
+        sub: `${a.magnitude_moving ? a.magnitude_moving.count : 0} evaluated`, cls: 'blue' },
       { label: 'Mean abs error',
         value: a.mean_abs_error_pct != null ? `${a.mean_abs_error_pct}%` : '\u2014',
         sub: '|actual - target| / target', cls: 'amber' },

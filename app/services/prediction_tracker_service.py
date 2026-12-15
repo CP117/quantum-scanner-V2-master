@@ -590,6 +590,22 @@ def _pct(hits: int, total: int) -> float | None:
     return round(100.0 * hits / total, 1) if total else None
 
 
+def _magnitude_group(rows: list[sqlite3.Row], *, flat: bool) -> dict[str, Any]:
+    """Magnitude hit rate for evaluated rows with flat or moving targets."""
+    group = []
+    for row in rows:
+        if row['status'] != 'evaluated' or row['magnitude_hit'] is None:
+            continue
+        is_flat = math.isclose(
+            float(row['target_price']), float(row['anchor_price']),
+            rel_tol=1e-9, abs_tol=1e-12,
+        )
+        if is_flat is flat:
+            group.append(row['magnitude_hit'])
+    hits = sum(1 for hit in group if hit)
+    return {'count': len(group), 'hits': hits, 'accuracy_pct': _pct(hits, len(group))}
+
+
 def _rates(rows: list[sqlite3.Row]) -> dict[str, Any]:
     """Counts and hit rates over a set of rows; percentages are None without a sample."""
     evaluated = [r for r in rows if r['status'] == 'evaluated']
@@ -604,6 +620,8 @@ def _rates(rows: list[sqlite3.Row]) -> dict[str, Any]:
         'directional_hits': sum(1 for h in directional if h),
         'directional_accuracy_pct': _pct(sum(1 for h in directional if h), len(directional)),
         'magnitude_accuracy_pct': _pct(sum(1 for h in magnitude if h), len(magnitude)),
+        'magnitude_flat': _magnitude_group(rows, flat=True),
+        'magnitude_moving': _magnitude_group(rows, flat=False),
     }
 
 
@@ -623,7 +641,8 @@ def accuracy_stats(market: str | None = None, source: str | None = None) -> dict
     bull_accuracy_pct, bear_accuracy_pct, expired_only) describe the
     directional sample and use 0.0 for an empty one, as before.
     """
-    query = ('SELECT status, direction, source, directional_hit, magnitude_hit, error_pct '
+    query = ('SELECT status, direction, source, direction_source, sample_origin, '
+             'anchor_price, target_price, directional_hit, magnitude_hit, error_pct '
              'FROM saved_predictions')
     params: list[Any] = []
     if market:
@@ -631,7 +650,8 @@ def accuracy_stats(market: str | None = None, source: str | None = None) -> dict
         params.append(market.lower())
     with _db() as c:
         market_rows = c.execute(query, params).fetchall()
-    rows = [r for r in market_rows if not source or r['source'] == source]
+    all_rows = [r for r in market_rows if not source or r['source'] == source]
+    rows = [r for r in all_rows if r['direction_source'] == 'price_model']
 
     overall = _rates(rows)
     errors = [abs(r['error_pct']) for r in rows
@@ -652,7 +672,10 @@ def accuracy_stats(market: str | None = None, source: str | None = None) -> dict
 
     by_source: dict[str, dict[str, Any]] = {}
     for kind in SOURCES:
-        rates = _rates([r for r in market_rows if r['source'] == kind])
+        rates = _rates([
+            r for r in market_rows
+            if r['source'] == kind and r['direction_source'] == 'price_model'
+        ])
         by_source[kind] = {
             key: rates[key] for key in (
                 'total_saved', 'open', 'evaluated', 'unresolved',
@@ -660,18 +683,49 @@ def accuracy_stats(market: str | None = None, source: str | None = None) -> dict
             )
         }
 
+    by_direction_source: dict[str, dict[str, Any]] = {}
+    for kind in ('price_model', 'composite_legacy'):
+        rates = _rates([r for r in all_rows if r['direction_source'] == kind])
+        by_direction_source[kind] = {
+            key: rates[key] for key in (
+                'total_saved', 'open', 'evaluated', 'unresolved',
+                'directional_accuracy_pct', 'magnitude_accuracy_pct',
+                'magnitude_flat', 'magnitude_moving',
+            )
+        }
+
+    by_sample_origin: dict[str, dict[str, Any]] = {}
+    for kind in ('ranked', 'random_slice'):
+        rates = _rates([
+            r for r in market_rows
+            if r['source'] == 'auto_scan'
+            and r['direction_source'] == 'price_model'
+            and r['sample_origin'] == kind
+        ])
+        by_sample_origin[kind] = {
+            key: rates[key] for key in (
+                'total_saved', 'open', 'evaluated', 'unresolved',
+                'directional_accuracy_pct', 'magnitude_accuracy_pct',
+                'magnitude_flat', 'magnitude_moving',
+            )
+        }
+
     return {
-        'total_saved': overall['total_saved'],
-        'open': overall['open'],
-        'evaluated': overall['evaluated'],
-        'unresolved': overall['unresolved'],
+        'total_saved': len(all_rows),
+        'open': sum(1 for r in all_rows if r['status'] == 'open'),
+        'evaluated': sum(1 for r in all_rows if r['status'] == 'evaluated'),
+        'unresolved': sum(1 for r in all_rows if r['status'] == 'unresolved'),
         'directional_accuracy_pct': overall['directional_accuracy_pct'],
         'magnitude_accuracy_pct': overall['magnitude_accuracy_pct'],
+        'magnitude_flat': overall['magnitude_flat'],
+        'magnitude_moving': overall['magnitude_moving'],
         'mean_abs_error_pct': round(statistics.fmean(errors), 2) if errors else None,
         'median_abs_error_pct': round(statistics.median(errors), 2) if errors else None,
         'magnitude_tolerance_pct': magnitude_tolerance_pct(),
         'by_direction': by_direction,
         'by_source': by_source,
+        'by_direction_source': by_direction_source,
+        'by_sample_origin': by_sample_origin,
         'filters': {'market': market, 'source': source},
         # Legacy keys.
         'total_predictions': overall['directional_total'],
