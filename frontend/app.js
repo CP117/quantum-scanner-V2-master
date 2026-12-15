@@ -410,6 +410,8 @@ function renderPrediction(payload, horizonLabel = '10-day') {
         ${isAdvanced ? '' : `
         <span>Strength <strong>${fixed(payload.strength_pct, 0)}%</strong></span>
         <span>Agreement <strong>${fixed(payload.agreement_pct, 0)}%</strong></span>
+        <span>Factor coverage <strong>${fixed(payload.family_coverage_pct, 0)}%</strong></span>
+        <span>Conflict (observed) <strong>${fixed(payload.disagreement_pct, 0)}%</strong></span>
         <span>ATR <strong>${fixed(payload.atr_pct, 2)}%</strong> per ${payload.horizon_unit_label || 'day'}</span>
         `}
         ${advancedBadges}

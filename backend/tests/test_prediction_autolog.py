@@ -418,6 +418,65 @@ def test_a_complete_row_is_predicted_from_the_snapshot_without_a_fetch(db, snaps
     assert prediction['current_price'] == 231.5
 
 
+def test_price_prediction_distinguishes_missing_neutral_and_conflicting_factors(monkeypatch):
+    family_keys = price_prediction_service._FAMILY_KEYS
+    family_scores = {key: None for key in family_keys}
+    row = _complete_row(
+        'AAPL',
+        last_price=100.0,
+        final_score=75.0,
+        final_direction='Bullish',
+        factor_breakdown={
+            'market': {'last_price': 100.0},
+            'secondary_composite': {'family_scores': family_scores},
+        },
+    )
+    monkeypatch.setattr(price_prediction_service, 'get_symbol_detail', lambda *args, **kwargs: row)
+    monkeypatch.setattr(price_prediction_service, 'get_daily_history', lambda *args, **kwargs: None)
+    monkeypatch.setattr(price_prediction_service, '_reaction_modifier', lambda value: (1.0, 'neutral'))
+    monkeypatch.setattr(price_prediction_service, '_volume_modifier', lambda value: (1.0, 'neutral'))
+    monkeypatch.setattr(price_prediction_service, '_regulatory_modifier',
+                        lambda *args: (1.0, 0.0, 'neutral', {}))
+    monkeypatch.setattr(price_prediction_service, '_options_gamma_boost',
+                        lambda *args: (1.0, 1.0, 'neutral'))
+    monkeypatch.setattr(price_prediction_service, '_predictive_consensus_confidence_bonus',
+                        lambda value: (0.0, 'neutral'))
+    monkeypatch.setattr(price_prediction_service, '_iob_target_dampener',
+                        lambda *args: (1.0, 'neutral'))
+
+    missing = price_prediction_service.predict_price('AAPL')
+    assert missing['family_coverage_pct'] == 0.0
+    assert missing['disagreement_pct'] == 0.0
+
+    family_scores.update({key: 50.0 for key in family_keys})
+    neutral = price_prediction_service.predict_price('AAPL')
+    assert neutral['family_coverage_pct'] == 100.0
+    assert neutral['disagreement_pct'] == 0.0
+    assert neutral['expected_pct_move'] == 0.0
+
+    family_scores.update({key: None for key in family_keys})
+    family_scores['institutional_confluence'] = 100.0
+    aligned = price_prediction_service.predict_price('AAPL')
+    assert aligned['agreement_pct'] == 22.0
+    assert aligned['family_coverage_pct'] == 22.0
+    assert aligned['disagreement_pct'] == 0.0
+    assert aligned['expected_pct_move'] > 0.0
+
+    family_scores['options_positioning'] = 0.0
+    mixed = price_prediction_service.predict_price('AAPL')
+    assert 0.0 < mixed['expected_pct_move'] < aligned['expected_pct_move']
+    assert mixed['disagreement_pct'] > 0.0
+
+    family_scores['options_positioning'] = None
+    family_scores['institutional_confluence'] = 0.0
+    conflicting = price_prediction_service.predict_price('AAPL')
+    assert conflicting['agreement_pct'] == 0.0
+    assert conflicting['family_coverage_pct'] == 22.0
+    assert conflicting['disagreement_pct'] == 100.0
+    assert conflicting['expected_pct_move'] == 0.0
+    assert conflicting['confidence'] < missing['confidence']
+
+
 # ---------------------------------------------------------------------------
 # The warmer
 # ---------------------------------------------------------------------------
