@@ -36,8 +36,9 @@ Hit rules (the pure functions below)
 Evaluation (evaluate_expired_predictions) reads Yahoo's daily chart
 through the shared provider budget: one request per symbol per pass,
 period1 two days before created_at, splits included. A session counts
-once it is final (17:00 New York for stocks, 01:00 UTC the next day for
-crypto). Rate limits, network errors, a denied budget and sessions
+once it is final (19:00 New York by default for stocks, configurable
+with MRD_CLOSE_FINAL_HOUR_NY, or 01:00 UTC the next day for crypto).
+Rate limits, network errors, a denied budget and sessions
 still in progress leave the row open and skip it for
 retry_backoff_seconds. A missing symbol, or no close within seven days
 of the expiry, marks it unresolved. start_evaluator runs one batch
@@ -661,9 +662,7 @@ def accuracy_stats(market: str | None = None, source: str | None = None) -> dict
 # Evaluation
 # ---------------------------------------------------------------------------
 
-# A stock session's close is final an hour after the 16:00 New York close;
-# a crypto day (UTC) an hour after midnight.
-STOCK_CLOSE_FINAL_LOCAL = clock_time(17, 0)
+# A crypto day (UTC) is final an hour after midnight.
 CRYPTO_CLOSE_GRACE = timedelta(hours=1)
 # How long after expiry a missing close is still worth waiting for, and
 # how far after the expiry date a close may fall and still count.
@@ -671,6 +670,16 @@ NO_CLOSE_GIVE_UP = timedelta(days=7)
 MAX_CLOSE_GAP_DAYS = 7
 
 HISTORY_URL = 'https://query1.finance.yahoo.com/v8/finance/chart/{symbol}'
+
+
+def close_final_hour_ny() -> int:
+    """New York hour at which a stock session's close is considered final."""
+    raw = os.environ.get('MRD_CLOSE_FINAL_HOUR_NY', '19').strip()
+    try:
+        hour = int(raw)
+    except ValueError:
+        return 19
+    return hour if 0 <= hour <= 23 else 19
 
 
 @dataclass(frozen=True)
@@ -697,14 +706,18 @@ PriceFn = Callable[[dict], 'float | CloseLookup | None']
 def session_is_final(session: date, market: str | None, now: datetime) -> bool:
     """Whether a daily bar's close can still change at `now`.
 
-    Stocks: final from 17:00 New York time on the session date. Crypto:
+    Stocks: final from MRD_CLOSE_FINAL_HOUR_NY (default 19:00) New York
+    time on the session date. Crypto:
     final from 01:00 UTC on the next day.
     """
     if (market or '').lower() == 'crypto':
         final_at = datetime.combine(session + timedelta(days=1), clock_time(0), tzinfo=timezone.utc)
         final_at += CRYPTO_CLOSE_GRACE
     else:
-        final_at = datetime.combine(session, STOCK_CLOSE_FINAL_LOCAL, tzinfo=ZoneInfo(quote_math.DEFAULT_TZ))
+        final_at = datetime.combine(
+            session, clock_time(close_final_hour_ny(), 0),
+            tzinfo=ZoneInfo(quote_math.DEFAULT_TZ),
+        )
     return now >= final_at
 
 
