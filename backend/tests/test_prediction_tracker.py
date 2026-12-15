@@ -435,3 +435,11 @@ def test_page_labels_match_the_rules():
     assert 'inside 95% band' not in PREDICTIONS_JS
     assert "'|actual - target| / target'" in PREDICTIONS_JS
     assert 'a.magnitude_tolerance_pct' in PREDICTIONS_JS
+
+
+def test_save_confirmation_uses_calendar_days():
+    app_js = (REPO_ROOT / 'frontend' / 'app.js').read_text(encoding='utf-8')
+    dashboard = (REPO_ROOT / 'frontend' / 'market-refinement-dashboard.html').read_text(encoding='utf-8')
+    assert 'expires in ${body.forward_days} days' in app_js
+    assert 'expires in 10 trading days' not in app_js
+    assert 'Saved 10-day forward predictions' not in dashboard

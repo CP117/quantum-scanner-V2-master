@@ -291,6 +291,7 @@ async function savePrediction() {
   const notes = notesEl ? (notesEl.value || '').slice(0, 1000) : '';
   if (btn) { btn.disabled = true; btn.textContent = 'Saving\u2026'; }
   try {
+    const forwardDays = Number(payload.forward_days || 10);
     const body = {
       symbol: payload.symbol,
       market,
@@ -300,7 +301,7 @@ async function savePrediction() {
                : payload.direction === 'Bearish' ? 'bear'
                : 'neutral',
       confidence_pct: Number(payload.confidence || 0),
-      forward_days: Number(payload.forward_days || 10),
+      forward_days: forwardDays,
       notes,
       full_payload: payload,
     };
@@ -314,7 +315,7 @@ async function savePrediction() {
       throw new Error(err.detail || `status ${res.status}`);
     }
     if (status) {
-      status.textContent = '\u2713 Saved \u00b7 expires in 10 trading days. View on the Prediction Tracker page.';
+      status.textContent = `\u2713 Saved \u00b7 expires in ${body.forward_days} days. View on the Prediction Tracker page.`;
       status.classList.add('is-ok');
     }
     if (btn) { btn.textContent = 'Saved'; }
