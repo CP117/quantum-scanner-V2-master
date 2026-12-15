@@ -289,6 +289,7 @@ def _wipe_disk_shards() -> dict:
     }
     candidates: list[Path] = []
     # 1) Anything under a `cache/` subdirectory is by definition a cache.
+    # This helper intentionally only handles container /app paths.
     for root in (Path('/app/app/data/cache'), Path('/app/data/cache')):
         if root.exists():
             candidates.extend(root.glob('*.json'))
