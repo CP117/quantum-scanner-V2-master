@@ -119,7 +119,7 @@ def _run_full_pass(
         for sym in chunk:
             cached = get_cached_quote(sym)
             stub = {'symbol': sym, '_tier': TIER_3}
-            if cached and cached_quote_is_usable(sym):
+            if cached and cached_quote_is_usable(cached):
                 stub['final_score'] = float(cached.get('final_score') or 0)
                 stub['change_pct'] = float(cached.get('change_pct') or 0)
                 stub['last_price'] = float(cached.get('last_price') or 0)
