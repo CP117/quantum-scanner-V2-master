@@ -22,6 +22,7 @@ from app.services.universe_extras import (
     remove_user_symbol,
 )
 from app.services.daily_history_service import invalidate as invalidate_daily_history
+from app.utils.json_safe import replace_non_finite
 
 log = logging.getLogger('app.phase5_routes')
 
@@ -92,7 +93,7 @@ def refresh_stock(symbol: str, market: str = Query('stocks')):
         upsert_rows(market, [payload])
     except Exception:
         pass
-    return payload
+    return replace_non_finite(payload)
 
 
 # ---------------------------------------------------------------------------

@@ -37,6 +37,7 @@ from pathlib import Path
 from fastapi import APIRouter, Body, HTTPException, Query
 
 from app.utils.input_tolerance import loose_bool, normalize_market, normalize_symbol
+from app.utils.json_safe import replace_non_finite
 
 log = logging.getLogger('app.future_mode_routes')
 
@@ -160,7 +161,7 @@ def future_mode_deep_refresh(
     elapsed_ms = int((time.monotonic() - t0) * 1000)
     payload['deep_refresh_elapsed_ms'] = elapsed_ms
     payload['deep_refresh_at_utc'] = int(time.time())
-    return payload
+    return replace_non_finite(payload)
 
 
 # ---------------------------------------------------------------------------
