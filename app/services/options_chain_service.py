@@ -23,6 +23,7 @@ from typing import Any
 import pandas as pd
 
 from app.config import settings
+from app.services import runtime
 from app.services.memory_store import memory_store
 
 # Small helper to keep env-var lookups uniform.
@@ -64,9 +65,9 @@ from threading import Lock as _TimeoutExecLock
 # realistic concurrency (~2 snap-workers × ~5 calls each) and risks
 # tripping Yahoo's per-client rate limit.
 _YF_TIMEOUT_EXECUTOR_LOCK = _TimeoutExecLock()
-_YF_TIMEOUT_EXECUTOR = ThreadPoolExecutor(
+_YF_TIMEOUT_EXECUTOR = runtime.REGISTRY.register_executor('yf-options-timeout', ThreadPoolExecutor(
     max_workers=16, thread_name_prefix='yf-options-timeout',
-)
+))
 _YF_CALL_TIMEOUT_SECONDS = 12.0
 # Track hung-call stats so /system/status can surface them and so we
 # can rebuild the executor if it ever truly fills up.
@@ -161,8 +162,9 @@ def _rebuild_yf_timeout_executor() -> None:
     with _YF_TIMEOUT_EXECUTOR_LOCK:
         try:
             old = _YF_TIMEOUT_EXECUTOR
-            _YF_TIMEOUT_EXECUTOR = ThreadPoolExecutor(
-                max_workers=16, thread_name_prefix='yf-options-timeout',
+            _YF_TIMEOUT_EXECUTOR = runtime.REGISTRY.register_executor(
+                'yf-options-timeout',
+                ThreadPoolExecutor(max_workers=16, thread_name_prefix='yf-options-timeout'),
             )
             _YF_TIMEOUT_STATS['executor_rebuilds'] += 1
             try:
@@ -288,9 +290,9 @@ _skip_reason: dict[str, str] = {}
 # so hung options fetches from prior batches don't starve new work —
 # their worker slots free as the underlying yfinance / CBOE HTTP calls
 # time out (see _YF_CALL_TIMEOUT_SECONDS above).
-_PREFETCH_POOL = ThreadPoolExecutor(
+_PREFETCH_POOL = runtime.REGISTRY.register_executor('opt-prefetch', ThreadPoolExecutor(
     max_workers=12, thread_name_prefix='opt-prefetch',
-)
+))
 
 # Stats surfaced via /system/status.options_chain_stats
 _stats = {'attempts': 0, 'hits_real': 0, 'cache_hits': 0, 'errors': 0,

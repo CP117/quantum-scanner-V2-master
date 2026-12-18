@@ -34,6 +34,9 @@ from app.services.tier_state_store import get_store
 from pathlib import Path
 from typing import Dict, Optional, Set
 
+from app.services import runtime
+from app.utils.atomic_write import write_text_atomic
+
 log = logging.getLogger('app.tier_manager')
 
 # ---------------------------------------------------------------------------
@@ -153,22 +156,31 @@ def _save_state() -> None:
                 'pinned': list(_pinned_symbols),
                 'saved_at': time.time(),
             }
-        fp.write_text(json.dumps(data, separators=(',', ':')), encoding='utf-8')
+        # Atomic, so a shutdown that ends mid-write leaves the old file.
+        write_text_atomic(fp, json.dumps(data, separators=(',', ':')))
         # Sync to the external store (no-op for InMemoryStateStore).
         try:
             store = get_store()
             store.bulk_load(data['assignments'], data['scores'])
-        except Exception:  # noqa: BLE001
-            log.debug('tier_manager: store sync failed during flush', exc_info=True)
-    except Exception:  # noqa: BLE001
-        log.debug('tier_manager: flush to disk failed', exc_info=True)
+        except Exception as exc:  # noqa: BLE001 - the disk copy above is already saved
+            log.warning('tier_manager: store sync failed during flush: %s: %s',
+                        type(exc).__name__, exc)
+    except Exception as exc:  # noqa: BLE001 - the next flush retries
+        log.warning('tier_manager: flush to disk failed: %s: %s', type(exc).__name__, exc)
+
+
+FLUSHER_THREAD_NAME = 'tier-state-flusher'
+_flush_stop = threading.Event()
 
 
 def _flush_loop() -> None:
-    """Background daemon: periodically flush state to disk."""
-    while True:
-        time.sleep(_FLUSH_INTERVAL_S)
+    """Background loop: flush state to disk every _FLUSH_INTERVAL_S until stopped.
+
+    Shutdown calls save_state_if_loaded() once more after this loop ends.
+    """
+    while not _flush_stop.wait(_FLUSH_INTERVAL_S):
         _save_state()
+        runtime.REGISTRY.heartbeat(FLUSHER_THREAD_NAME)
 
 
 # ---------------------------------------------------------------------------
@@ -576,18 +588,33 @@ _initialized = False
 _init_lock = threading.Lock()
 
 
-def initialize() -> None:
-    """Load persisted state and start the background flush thread.
+def initialize() -> runtime.ServiceHandle:
+    """Load persisted state once and start the background flush thread.
 
-    Idempotent — safe to call multiple times.
+    Idempotent — safe to call multiple times. Returns the flusher's handle.
     """
     global _initialized
     with _init_lock:
-        if _initialized:
-            return
+        first = not _initialized
         _initialized = True
 
-    _load_state()
-    t = threading.Thread(target=_flush_loop, name='tier-state-flusher', daemon=True)
-    t.start()
+    if first:
+        _load_state()
+    elif runtime.REGISTRY.is_running(FLUSHER_THREAD_NAME):
+        return runtime.REGISTRY.get(FLUSHER_THREAD_NAME)
+    handle = runtime.REGISTRY.start(FLUSHER_THREAD_NAME, _flush_loop, stop_event=_flush_stop)
     log.info('tier_manager: initialized (state flusher started)')
+    return handle
+
+
+def save_state_if_loaded() -> bool:
+    """Write tier state to disk once more, for shutdown.
+
+    Only after initialize() has loaded the saved state; before that the
+    in-memory state is empty and writing it would wipe data/tier_state.json.
+    """
+    with _init_lock:
+        loaded = _initialized
+    if loaded:
+        _save_state()
+    return loaded

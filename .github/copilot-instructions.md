@@ -16,7 +16,7 @@ A local-first market scanner. Backend: Python 3.12, FastAPI and uvicorn, assembl
 - Pin every new dependency to an exact version in `requirements.txt` or `requirements-dev.txt`, and explain it in the PR.
 - Once `app/services/net/` exists, all outbound HTTP to market-data hosts goes through it. Do not add direct `requests.get`, `httpx.get` or `yf.*` calls that bypass it.
 - Never retry HTTP 429. Honor `Retry-After`. Never rotate or randomize User-Agent strings.
-- No thread may start at import time. Background threads have a name prefix and a stop event, and (once Phase 5 lands) are registered with the thread registry.
+- No thread may start at import time. Background threads have a name prefix and a stop event, are registered with the thread registry (`REGISTRY` in `app/services/runtime.py`) and are started from the lifespan in `app/main.py`.
 - Do not swallow exceptions. A broad `except Exception` must log at WARNING or above with context, or increment a counter that an endpoint exposes.
 - Do not import modules or names that do not exist; `backend/tests/test_static_imports.py` enforces this.
 - Never log secrets (API keys, the admin token). Never commit user state or secrets under `data/`.

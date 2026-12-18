@@ -44,5 +44,6 @@ def system_status(batch: int = Query(0, ge=0)):
         yf_batch_executor=payload.get('yf_batch_executor') or {},
         mount_errors=mount_errors(),
         threads=payload.get('threads') or {},
+        background=payload.get('background') or {},
         state=payload['state'],
     )

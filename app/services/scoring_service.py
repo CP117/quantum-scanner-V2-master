@@ -16,6 +16,7 @@ from app.services.quote_cache import save_quote, get_cached_quote, cached_quote_
 from app.services.universe_service import filter_supported_provider_rows
 from app.services.crypto_provider_service import fetch_coingecko_snapshot, fetch_coingecko_snapshots
 from app.services import quote_math
+from app.services import runtime
 from app.utils.time import utcnowiso, freshness_label_from_age
 
 # Module-level logger.  Used by failure-path code (the `except` branches in
@@ -59,6 +60,9 @@ YF_ABANDONED_LIMIT = 2
 # 30 s is generous (a healthy batch of 100 symbols completes in 2-6 s)
 # and matches the outer provider-cascade budget.
 _YF_BATCH_TIMEOUT_SECONDS = float(_os.environ.get('YF_BATCH_TIMEOUT_SECONDS', '30.0'))
+# Phase 5: both waits run in slices this long, so a shutdown ends them
+# within one slice (runtime.stopping()).
+_YF_WAIT_SLICE_SECONDS = 0.5
 _YF_BATCH_EXECUTOR_LOCK = _threading.Lock()
 _YF_BATCH_STATS = {
     'submits': 0, 'completions': 0, 'timeouts': 0, 'errors': 0,
@@ -96,9 +100,9 @@ def configure_yf_download_limits() -> None:
         YF_DOWNLOAD_THREADS = threads
         YF_MAX_CONCURRENT_DOWNLOADS = max_concurrent
         _YF_DOWNLOAD_SLOTS = _threading.BoundedSemaphore(max_concurrent)
-        _YF_BATCH_EXECUTOR = _ScoringTpe(
+        _YF_BATCH_EXECUTOR = runtime.REGISTRY.register_executor('yf-download', _ScoringTpe(
             max_workers=max_concurrent + 1, thread_name_prefix='yf-download',
-        )
+        ))
     if old is not None:
         old.shutdown(wait=False, cancel_futures=True)
 
@@ -114,9 +118,9 @@ configure_yf_download_limits()
 # starving new work — hung futures release their worker slot when the
 # underlying HTTP call finally times out at the OS layer, and the pool
 # naturally heals over time.
-_INTRADAY_POOL = _ScoringTpe(
+_INTRADAY_POOL = runtime.REGISTRY.register_executor('intraday', _ScoringTpe(
     max_workers=24, thread_name_prefix='intraday',
-)
+))
 
 
 def yf_batch_executor_stats() -> dict:
@@ -170,6 +174,38 @@ def _yf_abandoned_download_finished(_future) -> None:
         _YF_ABANDONED_RUNNING = max(0, _YF_ABANDONED_RUNNING - 1)
 
 
+class _ShutdownWait(Exception):
+    """The app began shutting down while a download wait was in progress."""
+
+
+def _acquire_download_slot(slots) -> bool:
+    """Wait up to YF_SLOT_TIMEOUT_SECONDS for a slot. Raises _ShutdownWait."""
+    deadline = _time.monotonic() + YF_SLOT_TIMEOUT_SECONDS
+    while True:
+        remaining = deadline - _time.monotonic()
+        if slots.acquire(timeout=max(0.0, min(_YF_WAIT_SLICE_SECONDS, remaining))):
+            return True
+        if runtime.stopping():
+            raise _ShutdownWait()
+        if remaining <= _YF_WAIT_SLICE_SECONDS:
+            return False
+
+
+def _download_result(fut):
+    """fut.result() within _YF_BATCH_TIMEOUT_SECONDS. Raises the futures
+    TimeoutError on timeout and _ShutdownWait once shutdown begins."""
+    deadline = _time.monotonic() + _YF_BATCH_TIMEOUT_SECONDS
+    while True:
+        remaining = deadline - _time.monotonic()
+        try:
+            return fut.result(timeout=max(0.0, min(_YF_WAIT_SLICE_SECONDS, remaining)))
+        except _ScoringFTimeout:
+            if runtime.stopping():
+                raise _ShutdownWait() from None
+            if remaining <= _YF_WAIT_SLICE_SECONDS:
+                raise
+
+
 def _yf_download_with_timeout(**kwargs):
     """Run `yf.download(**kwargs)` within the bounds described above.
 
@@ -178,6 +214,7 @@ def _yf_download_with_timeout(**kwargs):
     (busy), while too many abandoned calls are still running (refused), on
     timeout, or on error. Timeouts and errors also mark a provider failure;
     busy and refused are this process's own backpressure, so they do not.
+    Once the app begins shutting down it returns None without counting.
     """
     global _YF_ABANDONED_RUNNING
     # Pop wrapper-only kwargs that yfinance doesn't accept.
@@ -187,7 +224,13 @@ def _yf_download_with_timeout(**kwargs):
     with _YF_BATCH_EXECUTOR_LOCK:
         slots = _YF_DOWNLOAD_SLOTS
         executor = _YF_BATCH_EXECUTOR
-    if not slots.acquire(timeout=YF_SLOT_TIMEOUT_SECONDS):
+    if runtime.stopping():
+        return None
+    try:
+        acquired = _acquire_download_slot(slots)
+    except _ShutdownWait:
+        return None
+    if not acquired:
         with _YF_BATCH_EXECUTOR_LOCK:
             _YF_BATCH_STATS['yf_download_busy'] += 1
         return None
@@ -200,13 +243,18 @@ def _yf_download_with_timeout(**kwargs):
         try:
             fut = executor.submit(yf.download, **kwargs)
         except RuntimeError:
-            # Executor shut down (only configure_yf_download_limits does that).
+            # Executor shut down: configure_yf_download_limits, or shutdown.
+            if runtime.stopping():
+                return None
             with _YF_BATCH_EXECUTOR_LOCK:
                 _YF_BATCH_STATS['errors'] += 1
             mark_provider_failure('yf.download_timeout_or_error')
             return None
         try:
-            out = fut.result(timeout=_YF_BATCH_TIMEOUT_SECONDS)
+            out = _download_result(fut)
+        except _ShutdownWait:
+            fut.cancel()
+            return None
         except _ScoringFTimeout:
             # cancel() succeeds only for a call that never started.
             abandoned = not fut.cancel()
@@ -2782,8 +2830,11 @@ def score_symbol_rows(
 
     `force_full_symbols` additionally promotes the named batch members
     to Pass 2, regardless of their Pass-1 rank.
+
+    Phase 5: once the app begins shutting down (runtime.stopping()) this
+    returns [] at the next checkpoint instead of finishing the batch.
     """
-    if not rows:
+    if not rows or runtime.stopping():
         return []
     # Determine which symbols qualify for real options-chain pulls in this pass.
     # Active-scan pool symbols (rotating top names) get the real chain; others
@@ -2859,6 +2910,8 @@ def score_symbol_rows(
     except Exception as exc:
         mark_provider_failure(str(exc))
         symbol_to_quote = {}
+    if runtime.stopping():
+        return []
     intraday_by_symbol: dict[str, dict] = {}
     # Decide which symbols actually need a separate `fetch_intraday_shape`
     # call.  download_quotes() now extracts open/high/low/volume from the
@@ -2894,10 +2947,7 @@ def score_symbol_rows(
             # per sweep at 3k universe = ~360 thread creations per
             # sweep for intraday alone.  Persistent pool is sized 2x
             # (24 workers) to absorb hung sockets from previous batches.
-            from concurrent.futures import (
-                as_completed,
-                TimeoutError as _FuturesTimeoutError,
-            )
+            from concurrent.futures import FIRST_COMPLETED, wait as _futures_wait
             futures = {
                 _INTRADAY_POOL.submit(
                     fetch_intraday_shape,
@@ -2906,24 +2956,38 @@ def score_symbol_rows(
                 ): sym
                 for sym in needs_intraday
             }
-            try:
-                for fut in as_completed(futures, timeout=25):
+            # Wait up to 25 s in total, in half-second slices so a
+            # shutdown stops the wait (Phase 5).
+            pending = set(futures)
+            deadline = _time.monotonic() + 25
+            while pending and not runtime.stopping():
+                remaining = deadline - _time.monotonic()
+                if remaining <= 0:
+                    break
+                done, pending = _futures_wait(
+                    pending, timeout=min(0.5, remaining), return_when=FIRST_COMPLETED,
+                )
+                for fut in done:
                     sym = futures[fut]
                     try:
                         intraday_by_symbol[sym] = fut.result() or {}
                     except Exception:
                         intraday_by_symbol[sym] = {}
-            except _FuturesTimeoutError:
+            if runtime.stopping():
+                return []
+            if pending:
                 log.debug(
-                    'intraday parallel fetch: as_completed timed out at '
-                    '25s; %d/%d done', len(intraday_by_symbol),
-                    len(needs_intraday),
+                    'intraday parallel fetch: timed out at 25s; %d/%d done',
+                    len(intraday_by_symbol), len(needs_intraday),
                 )
                 # Fill any unfinished symbols with empty dicts so the
                 # rest of scoring sees a uniform shape.
                 for sym in needs_intraday:
                     intraday_by_symbol.setdefault(sym, {})
         except Exception as exc:  # noqa: BLE001
+            if runtime.stopping():
+                # The pool is shut down; no sequential fallback at shutdown.
+                return []
             log.warning('intraday parallel fetch failed (%s); falling back to sequential', exc)
             for sym in needs_intraday:
                 intraday_by_symbol[sym] = fetch_intraday_shape(
@@ -2957,6 +3021,8 @@ def score_symbol_rows(
         await_prefetch_for_batch(batch_symbols, timeout=8.0)
     except Exception:
         pass
+    if runtime.stopping():
+        return []
 
     # Phase 26.18 / Tier 2.3: parallel options-chain pre-warm.
     #
@@ -3012,6 +3078,8 @@ def score_symbol_rows(
             log.debug('tier 2.3 options prefetch failed (non-fatal): %s', exc)
 
     for row in rows:
+        if runtime.stopping():
+            return []
         symbol = row.get('symbol', '')
         intraday = intraday_by_symbol.get(symbol) or {}
         live = symbol_to_quote.get(symbol)
@@ -3169,6 +3237,8 @@ def score_symbol_rows(
             'state': 'degraded',
         })
 
+    if runtime.stopping():
+        return []
     # Phase 26.18 / Tier 3.3 — Pass 2: promote the top-K to full depth.
     #
     # Selection rules (UNION):
@@ -3231,6 +3301,8 @@ def score_symbol_rows(
             sym for sym, _ in ranked[:_MAX_FORCED_OPTIONS_PER_BATCH]
         )
         for sym in candidates:
+            if runtime.stopping():
+                return []
             kwargs = pass2_inputs.get(sym)
             idx = pass2_indices.get(sym)
             if kwargs is None or idx is None:

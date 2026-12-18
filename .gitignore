@@ -24,5 +24,8 @@ data/admin_token.txt
 # Written at runtime by the launchers and the tunnel helper (current URLs)
 app/data/public_url.txt
 
+# Left behind when a shutdown ends an atomic write (app/utils/atomic_write.py)
+*.tmp
+
 # Soak run output
 soak*.csv

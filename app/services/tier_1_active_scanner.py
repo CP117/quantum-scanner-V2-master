@@ -25,14 +25,13 @@ import logging
 import threading
 import time
 
-from app.services import tier_manager, tier_resilience
+from app.services import runtime, tier_manager, tier_resilience
 from app.services.tier_manager import TIER_1
 
 log = logging.getLogger('app.tier1_scanner')
 
+SCANNER_THREAD_NAME = 'tier1-scanner'
 _stop_event = threading.Event()
-_thread: threading.Thread | None = None
-_thread_lock = threading.Lock()
 
 # Telemetry
 _last_tick_at: float = 0.0
@@ -84,6 +83,7 @@ def _tier1_loop(interval_seconds: float) -> None:
         _last_tick_at = time.time()
         _total_ticks += 1
         tier_resilience.heartbeat(1)
+        runtime.REGISTRY.heartbeat(SCANNER_THREAD_NAME)
 
         # Adaptive back-off.
         if elapsed > 5.0:
@@ -100,7 +100,7 @@ def _tier1_loop(interval_seconds: float) -> None:
                 consecutive_slow = max(0, consecutive_slow - 1)
 
         sleep_time = interval_seconds * (5.0 if monitor_only else 1.0)
-        time.sleep(max(0.1, sleep_time - elapsed))
+        _stop_event.wait(max(0.1, sleep_time - elapsed))
 
 
 def _run_tick(
@@ -170,18 +170,20 @@ def _run_tick(
 # Start / stop
 # ---------------------------------------------------------------------------
 
-def start_tier1_scanner(interval_seconds: float | None = None) -> bool:
-    """Start the Tier 1 scanner thread.  Returns True if newly started.
+def start_tier1_scanner(interval_seconds: float | None = None) -> runtime.ServiceHandle | None:
+    """Start the Tier 1 scanner thread; returns its handle, or None when skipped.
 
     *interval_seconds* defaults to ``settings.tier_1_interval_seconds``.
-    Idempotent — subsequent calls are no-ops.
+    Idempotent: a second call returns the running handle.
     """
-    global _thread
     import sys
     in_pytest = ('PYTEST_CURRENT_TEST' in __import__('os').environ or 'pytest' in sys.modules)
     if in_pytest and __import__('os').environ.get('TIER1_FORCE_START') != '1':
         log.info('tier1_scanner: skipped under pytest')
-        return False
+        return None
+
+    if runtime.REGISTRY.is_running(SCANNER_THREAD_NAME):
+        return runtime.REGISTRY.get(SCANNER_THREAD_NAME)
 
     if interval_seconds is None:
         try:
@@ -190,33 +192,23 @@ def start_tier1_scanner(interval_seconds: float | None = None) -> bool:
         except Exception:  # noqa: BLE001
             interval_seconds = 3.0
 
-    with _thread_lock:
-        if _thread is not None and _thread.is_alive():
-            return False
-        _stop_event.clear()
-        _thread = threading.Thread(
-            target=_tier1_loop,
-            args=(interval_seconds,),
-            name='tier1-scanner',
-            daemon=True,
-        )
-        _thread.start()
+    handle = runtime.REGISTRY.start(
+        SCANNER_THREAD_NAME, _tier1_loop, args=(interval_seconds,), stop_event=_stop_event,
+    )
     log.info('tier1_scanner: thread launched (interval=%.1fs)', interval_seconds)
-    return True
+    return handle
 
 
 def stop_tier1_scanner(timeout: float = 5.0) -> None:
     """Signal the Tier 1 scanner to stop and wait for *timeout* seconds."""
-    _stop_event.set()
-    if _thread is not None:
-        _thread.join(timeout=timeout)
+    runtime.REGISTRY.stop(SCANNER_THREAD_NAME, timeout)
 
 
 def get_status() -> dict:
     """Return Tier 1 scanner telemetry."""
     return {
         'tier': 1,
-        'running': _thread is not None and _thread.is_alive(),
+        'running': runtime.REGISTRY.is_running(SCANNER_THREAD_NAME),
         'last_tick_at': _last_tick_at or None,
         'total_ticks': _total_ticks,
         'total_rescored': _total_rescored,

@@ -116,6 +116,7 @@ def get_system_status(batch: int = 0) -> dict:
         'active_scan_pool': pool_stats(),
         'gc_stats': _gc_stats_safe(),
         'threads': _thread_summary_safe(),
+        'background': _background_snapshot_safe(),
         'state': 'ok' if not degraded else 'degraded',
     }
 
@@ -138,6 +139,17 @@ def _thread_summary_safe() -> dict:
         return thread_summary()
     except Exception as exc:  # noqa: BLE001
         log.warning('status: thread summary failed: %s: %s', type(exc).__name__, exc)
+        return {}
+
+
+def _background_snapshot_safe() -> dict:
+    """Phase 5: the registry's services and executors. A failure is logged
+    and leaves the block empty rather than failing the status endpoint."""
+    try:
+        from app.services.runtime import REGISTRY
+        return REGISTRY.snapshot()
+    except Exception as exc:  # noqa: BLE001
+        log.warning('status: background snapshot failed: %s: %s', type(exc).__name__, exc)
         return {}
 
 

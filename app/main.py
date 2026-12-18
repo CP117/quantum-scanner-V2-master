@@ -69,7 +69,7 @@ from app.routes.status import router as status_router
 from app.routes.detail import router as detail_router
 from app.routes.active_scan import router as active_scan_router
 from app.routes.guidebook import router as guidebook_router
-from app.services.warmer_service import start_warmer, stop_warmer
+from app.services import runtime
 
 FRONTEND_DIR = Path(__file__).resolve().parent.parent / 'frontend'
 
@@ -129,12 +129,391 @@ async def _signal_index_refresher():
     """
     import asyncio
     from app.regulatory.services.signal_service import refresh_signal_index
+    last_error = None
     while True:
         try:
             await refresh_signal_index()
-        except Exception:
-            pass
+            last_error = None
+        except Exception as exc:  # noqa: BLE001 - retried next minute
+            # A new error is a warning; the same error again is debug.
+            text = f'{type(exc).__name__}: {exc}'
+            level = logging.DEBUG if text == last_error else logging.WARNING
+            logging.getLogger('app.regulatory').log(level, 'signal index refresh failed: %s', text)
+            last_error = text
         await asyncio.sleep(60)
+
+
+# --- Phase 5: background services -------------------------------------------
+# Importing this module mounts the routers and starts nothing. The lifespan
+# below starts the background services (when MRD_START_BACKGROUND is not 0)
+# in the order they used to start at import time, and stops them all on
+# shutdown. app/services/runtime.py keeps the registry of every thread and
+# executor they use.
+
+_startup_log = logging.getLogger('app.startup')
+_shutdown_log = logging.getLogger('app.shutdown')
+
+# Seconds of the shutdown budget kept for the final flushes after the
+# background threads are stopped, and for the process to exit after them.
+_FLUSH_RESERVE_SECONDS = 2.0
+_EXIT_GRACE_SECONDS = 1.0
+# Longest wait for each regulatory shutdown step.
+_REGULATORY_STOP_TIMEOUT_SECONDS = 2.0
+
+
+def _start_step(label: str, fn, *, mount_name: str | None = None, logger: str = 'app.startup') -> None:
+    """Run one startup step. A failure is logged (and, for steps that used to
+    run while their router mounted, recorded under the same mount_errors
+    name), and the next step still runs."""
+    try:
+        fn()
+    except Exception as exc:  # noqa: BLE001 - one service must not stop the others
+        if mount_name is not None:
+            _record_mount_error(mount_name, exc, logger=logger)
+        else:
+            logging.getLogger(logger).exception('startup: %s failed: %s', label, exc)
+
+
+def _start_prediction_tracker() -> None:
+    # Phase 22: create or upgrade the tracker schema, then start the
+    # evaluator that scores saved predictions once they expire.
+    from app.services.prediction_tracker_service import init_db, start_evaluator
+    init_db()
+    start_evaluator()
+
+
+def _start_cache_audit() -> None:
+    # Cache deduplication: one non-blocking validation pass at startup.
+    from app.services.cache_dedupe_service import start_startup_audit
+    start_startup_audit()
+
+
+def _clear_crypto_cooldowns() -> None:
+    # Phase 16: clear stale failure cooldowns for crypto -USD symbols so the
+    # CryptoCompare daily-history fallback gets a chance to fill them.
+    from app.services.daily_history_service import invalidate_failed_crypto
+    invalidate_failed_crypto()
+
+
+def _start_scan_loop() -> None:
+    # Phase 12: the single background scan loop behind /api/scan/snapshot,
+    # so secondary devices mirror what the host already scored. Under
+    # `uvicorn --reload` start_scan_loop() skips the watcher parent.
+    from app.services.snapshot_store import start_scan_loop
+    start_scan_loop()
+
+
+def _start_top10_lane() -> None:
+    # Phase 26.39: leveraged-variant top-10 priority lane, gated inside by
+    # is_leveraged_variant(); started after the scan loop so it never wins
+    # a race during cold boot.
+    from app.services.top10_priority_service import start_top10_priority_lane
+    if start_top10_priority_lane(interval_seconds=2.0, top_n=10) is not None:
+        _startup_log.info('leveraged-variant: top-10 priority lane ACTIVE (2 s cadence)')
+
+
+def _start_wedge_watchdog() -> None:
+    # Phase 26.46: writes data/wedge_watchdog.json every 30 s with thread
+    # stacks, so a wedged backend can be diagnosed from disk.
+    from app.services.wedge_watchdog import start_wedge_watchdog
+    start_wedge_watchdog()
+    _startup_log.info('wedge watchdog ACTIVE -> data/wedge_watchdog.json (30 s cadence)')
+
+
+def _start_nasdaq_refresh() -> None:
+    # Background refresh of the NASDAQ canonical listing.
+    from app.services.universe_extras import refresh_nasdaq_in_background
+    refresh_nasdaq_in_background()
+
+
+def _start_tiered_scanner() -> None:
+    # Phase 28: tiered universe. Supporting services first, then each tier.
+    # 1. GPU detection (before the Tier 3 scanner picks its interval).
+    from app.services.gpu_acceleration import initialize as _gpu_init
+    _gpu_init()
+    # 2. Tier cache store (Tier 3 disk-flush thread).
+    from app.services.tier_cache_store import initialize as _tc_init
+    _tc_init()
+    # 3. Tier manager (loads the saved state, starts its flush thread), then
+    #    seed every universe symbol into Tier 3 (symbols with a saved
+    #    assignment keep it).
+    from app.services.tier_manager import initialize as _tm_init, seed_universe
+    _tm_init()
+    for market in ('stocks', 'crypto'):
+        try:
+            seed_universe(market)
+        except Exception as exc:  # noqa: BLE001
+            _startup_log.warning('tier_manager: seed_universe(%s) failed: %s', market, exc)
+    # 4. Resilience watchdog.
+    from app.services.tier_resilience import start_watchdog
+    start_watchdog()
+    # 5. Restore watchlist pins into the tier manager.
+    try:
+        from app.services.watchlist_service import restore_pins_to_tier_manager
+        restore_pins_to_tier_manager()
+    except Exception as exc:  # noqa: BLE001
+        _startup_log.warning('watchlist_service: restore_pins failed: %s', exc)
+    # 6. The scanner tiers.
+    from app.services.tier_1_active_scanner import start_tier1_scanner
+    from app.services.tier_2_monitor_scanner import start_tier2_scanner
+    from app.services.tier_3_background_scanner import start_tier3_scanner
+    t1, t2, t3 = start_tier1_scanner(), start_tier2_scanner(), start_tier3_scanner()
+    _startup_log.info(
+        'tiered scanner: T1=%s T2=%s T3=%s',
+        *('ACTIVE' if handle is not None else 'skipped' for handle in (t1, t2, t3)),
+    )
+
+
+def _start_background_services() -> None:
+    """Start what used to start when app.main was imported, in the same order."""
+    _start_step('prediction tracker', _start_prediction_tracker,
+                mount_name='prediction_tracker', logger='app.prediction_tracker')
+    _start_step('cache dedupe startup audit', _start_cache_audit,
+                mount_name='cache_admin', logger='app.cache_dedupe')
+    _start_step('invalidate_failed_crypto', _clear_crypto_cooldowns)
+    _start_step('snapshot scan loop', _start_scan_loop, mount_name='snapshot', logger='app.snapshot')
+    _start_step('top-10 priority lane', _start_top10_lane)
+    _start_step('wedge watchdog', _start_wedge_watchdog)
+    _start_step('NASDAQ listing refresh', _start_nasdaq_refresh)
+    _start_step('tiered scanner', _start_tiered_scanner, mount_name='tiered_scanner')
+
+
+def _tune_gc() -> None:
+    # Phase 26.33: tune the GC for long-haul scans before anything else
+    # populates the heap. Defers gen-2 collections out of the scoring hot
+    # path; without this the gen-2 walk fires randomly during batches once
+    # the heap passes ~400 MB and CPU bounces between 10 % and 100 %.
+    try:
+        from app.services.gc_service import tune_for_long_haul
+        tune_for_long_haul()
+    except Exception as exc:  # noqa: BLE001
+        _startup_log.warning('GC tuning failed: %s: %s', type(exc).__name__, exc)
+
+
+def _widen_anyio_threadpool() -> None:
+    # Phase 26.35: widen FastAPI/anyio's sync-endpoint threadpool. Every
+    # non-async route handler runs on it, and the default (min(32, cpu+4),
+    # 8 threads on a 4-core box) lets 8 requests stuck on a lock held by a
+    # hung snap-worker queue every later request, /system/status included.
+    try:
+        import anyio
+        limiter = anyio.to_thread.current_default_thread_limiter()
+        if limiter.total_tokens < 64:
+            limiter.total_tokens = 64
+            _startup_log.info(
+                'anyio threadpool widened to 64 tokens '
+                '(prevents /system/status spinning when locks are contested)',
+            )
+    except Exception as exc:  # noqa: BLE001
+        _startup_log.warning('anyio threadpool not widened: %s: %s', type(exc).__name__, exc)
+
+
+def _track_task(app: FastAPI, coro) -> 'asyncio.Task':
+    """Create a task the shutdown cancels."""
+    import asyncio
+    task = asyncio.create_task(coro)
+    app.state._background_tasks.append(task)
+    return task
+
+
+async def _start_lifespan_services(app: FastAPI) -> None:
+    """The services the lifespan always owned, in their original order."""
+    import asyncio
+    import random
+
+    try:
+        # The quote-cache write-behind worker belongs to the lifespan, so
+        # reload/watch processes never get an unmanaged writer.
+        from app.services.maintenance_service import start_maintenance_thread
+        start_maintenance_thread()
+    except Exception as exc:  # noqa: BLE001
+        logging.getLogger('app.maintenance').warning('quote-cache maintenance startup failed: %s', exc)
+    try:
+        from app.services.warmer_service import start_warmer
+        start_warmer()
+    except Exception as exc:  # noqa: BLE001
+        logging.getLogger('app.warmer').warning('quote warmer startup failed: %s', exc)
+
+    if settings.memory_cache_warmup_enabled:
+        try:
+            from app.services.quote_cache import warm_quote_cache
+
+            async def _warm_quote_disk_cache():
+                jitter = max(0, settings.memory_cache_warmup_jitter_seconds)
+                if jitter:
+                    await asyncio.sleep(random.uniform(0, jitter))
+                # Local recovery at a low rate. It never calls providers, and
+                # tier-aware RAM admission keeps foreground/Tier 1 entries
+                # ahead of this background work.
+                loaded = await asyncio.to_thread(warm_quote_cache, rate_limit_per_second=10.0)
+                logging.getLogger('app.quote_cache').info(
+                    'cold-start quote-cache recovery loaded %d shards', loaded,
+                )
+
+            _track_task(app, _warm_quote_disk_cache())
+        except Exception as exc:  # noqa: BLE001
+            logging.getLogger('app.quote_cache').warning(
+                'cold-start quote-cache recovery failed to schedule: %s', exc,
+            )
+
+    # Phase 24: cold-start daily-history pre-warm. Every symbol in the active
+    # universe goes onto the bounded prefetch queue, which the 10 workers
+    # drain at about 10 symbols/s; after ~12 min the scoring loop stops
+    # hitting the network for daily history. PREFETCH_DAILY_HISTORY=0 skips
+    # it on memory-constrained machines.
+    if settings.memory_cache_warmup_enabled and os.environ.get('PREFETCH_DAILY_HISTORY', '1') != '0':
+        history_log = logging.getLogger('app.daily_history')
+        try:
+            from app.services.universe_service import load_universe
+            from app.services.daily_history_service import prefetch_daily_history
+            stock_uni = load_universe('stocks') or []
+            crypto_uni = load_universe('crypto') or []
+
+            async def _enqueue_history_warmup():
+                jitter = max(0, settings.memory_cache_warmup_jitter_seconds)
+                if jitter:
+                    await asyncio.sleep(random.uniform(0, jitter))
+                queued = 0
+                for row in [*stock_uni, *crypto_uni]:
+                    sym = row.get('symbol') if isinstance(row, dict) else None
+                    if sym:
+                        prefetch_daily_history(sym)
+                        queued += 1
+                history_log.info(
+                    'cold-start prewarm: enqueued %d symbols (stocks=%d crypto=%d) for background fetch',
+                    queued, len(stock_uni), len(crypto_uni),
+                )
+
+            _track_task(app, _enqueue_history_warmup())
+            history_log.info('cold-start prewarm scheduled with up to %ds jitter',
+                             settings.memory_cache_warmup_jitter_seconds)
+        except Exception as exc:  # noqa: BLE001
+            history_log.warning('cold-start prewarm failed: %s', exc)
+
+    # Regulatory monitor: SQLite and the signal-index refresher run in every
+    # process. The heavy SEC autoscan scheduler runs here only with
+    # REGULATORY_INPROCESS=1; otherwise start_regulatory.{bat,sh} runs it as
+    # a separate writer (see app/regulatory/standalone_runner.py).
+    regulatory_log = logging.getLogger('app.regulatory')
+    try:
+        from app.regulatory.db.database import init_db as _reg_init_db
+        from app.regulatory.services.cik_lookup_service import initialize as _reg_init_cik
+        await _reg_init_db()
+        # The SEC ticker -> CIK map loads in the background; it can take a
+        # few seconds on a cold start.
+        _track_task(app, _reg_init_cik())
+        if os.environ.get('REGULATORY_INPROCESS', '0') == '1':
+            from app.regulatory.services.monitor_service import (
+                start_scheduler as _reg_start_scheduler,
+                stop_scheduler as _reg_stop_scheduler,
+            )
+            await _reg_start_scheduler()
+            app.state._reg_stop_scheduler = _reg_stop_scheduler
+            regulatory_log.info('regulatory scheduler running IN-PROCESS (REGULATORY_INPROCESS=1)')
+        else:
+            regulatory_log.info(
+                'regulatory scheduler decoupled — start `start_regulatory.{bat,sh}` '
+                'separately to enable the SEC autoscan writer. Main app will read '
+                'from `data/regulatory.db` only.'
+            )
+        # The signal-index refresher always runs (a cheap SQLite read).
+        _track_task(app, _signal_index_refresher())
+    except Exception as exc:  # noqa: BLE001
+        regulatory_log.exception('regulatory startup failed: %s', exc)
+
+    # Phase 26.10: publish a fresh trycloudflare URL on every boot. If the
+    # launcher already started cloudflared the URL shows up within the grace
+    # period and nothing happens; otherwise (a direct uvicorn launch) one is
+    # started here so /api/public-url has a working link.
+    try:
+        from app.routes.public_url_admin import ensure_public_url_on_startup
+        await ensure_public_url_on_startup()
+    except Exception as exc:  # noqa: BLE001
+        logging.getLogger('app.public_url').warning(
+            'startup tunnel auto-refresh failed to schedule: %s', exc,
+        )
+
+
+def _flush_step(label: str, fn) -> None:
+    try:
+        fn()
+    except Exception as exc:  # noqa: BLE001 - the other flushes still run
+        _shutdown_log.warning('shutdown: %s flush failed: %s: %s', label, type(exc).__name__, exc)
+
+
+def _flush_tier_state() -> None:
+    from app.services.tier_manager import save_state_if_loaded
+    save_state_if_loaded()
+
+
+def _flush_tier3_summaries() -> None:
+    from app.services.tier_cache_store import flush_tier3_summaries
+    flush_tier3_summaries()
+
+
+def _flush_quote_cache() -> None:
+    # After maintenance has stopped, so no older maintenance snapshot races it.
+    from app.services.quote_cache import flush_now
+    flush_now()
+
+
+def _flush_daily_history() -> None:
+    from app.services.daily_history_service import flush_for_shutdown
+    flush_for_shutdown(timeout=1.0)
+
+
+async def _stop_background_services(app: FastAPI) -> None:
+    """Stop everything within MRD_SHUTDOWN_TIMEOUT_SECONDS, then flush state.
+
+    The exit guard is armed first: if the process is still alive when the
+    budget runs out (a worker stuck in a network call keeps Python waiting
+    at exit), it logs the threads still running and exits. When threads
+    are still running after the flushes, a second guard ends the process
+    _EXIT_GRACE_SECONDS later instead of waiting out the budget.
+    """
+    import asyncio
+    import time as _time
+
+    budget = runtime.shutdown_timeout_seconds()
+    began = _time.monotonic()
+    _shutdown_log.info('shutdown: stopping background services (budget %.0f s)', budget)
+    runtime.arm_exit_guard(budget)
+
+    for task in list(app.state._background_tasks):
+        if not task.done():
+            task.cancel()
+    stop_scheduler = getattr(app.state, '_reg_stop_scheduler', None)
+    if stop_scheduler is not None:
+        try:
+            await asyncio.wait_for(stop_scheduler(), _REGULATORY_STOP_TIMEOUT_SECONDS)
+        except Exception as exc:  # noqa: BLE001
+            _shutdown_log.warning('shutdown: regulatory scheduler stop failed: %s: %s',
+                                  type(exc).__name__, exc)
+    try:
+        # Phase 21: drain the shared regulatory HTTP pool.
+        from app.regulatory.services.http_client import close_all as _reg_http_close
+        await asyncio.wait_for(_reg_http_close(), _REGULATORY_STOP_TIMEOUT_SECONDS)
+    except Exception as exc:  # noqa: BLE001
+        _shutdown_log.warning('shutdown: regulatory HTTP pool close failed: %s: %s',
+                              type(exc).__name__, exc)
+
+    remaining = budget - (_time.monotonic() - began)
+    survivors = runtime.REGISTRY.stop_all(
+        max(0.5, remaining - _FLUSH_RESERVE_SECONDS - _EXIT_GRACE_SECONDS),
+    )
+
+    _flush_step('tier state', _flush_tier_state)
+    _flush_step('Tier 3 summaries', _flush_tier3_summaries)
+    _flush_step('quote cache', _flush_quote_cache)
+    _flush_step('daily history', _flush_daily_history)
+    _shutdown_log.info(
+        'shutdown: done in %.1f s (%d registered thread(s) still running)',
+        _time.monotonic() - began, len(survivors),
+    )
+    if survivors:
+        # Python joins executor workers at exit, so a stuck one would hold
+        # the process until the budget ran out.
+        runtime.arm_exit_guard(_EXIT_GRACE_SECONDS, reason='a second after the final flushes')
 
 
 @asynccontextmanager
@@ -143,216 +522,23 @@ async def lifespan(app: FastAPI):
     # lives (never the token itself).
     try:
         announce_security_settings()
-    except Exception:
-        pass
-    # Phase 26.33: tune the GC for long-haul scans before anything else
-    # populates the heap.  Defers gen-2 collections out of the scoring
-    # hot path; without this, the gen-2 walk fires randomly during
-    # batches once the heap grows past ~400 MB (after pass 1) and
-    # produces the 10%↔100% CPU bouncing pattern the user observed.
+    except Exception as exc:  # noqa: BLE001
+        _startup_log.warning('security settings announcement failed: %s: %s',
+                             type(exc).__name__, exc)
+    _widen_anyio_threadpool()
+    app.state._background_tasks = []
+    app.state._reg_stop_scheduler = None
+    if not runtime.background_enabled():
+        _startup_log.info('MRD_START_BACKGROUND=0: no background services started')
+        yield
+        return
+    _tune_gc()
+    _start_background_services()
+    await _start_lifespan_services(app)
     try:
-        from app.services.gc_service import tune_for_long_haul
-        tune_for_long_haul()
-    except Exception:
-        pass
-    # Phase 26.35: widen FastAPI/anyio's sync-endpoint threadpool.
-    # FastAPI runs every non-async route handler on this pool.  Default
-    # is `min(32, cpu+4)` which on a 4-core box is only 8 threads — so
-    # if 8 concurrent requests touch a lock that's held by a hung
-    # snap-worker, the pool saturates and EVERY subsequent request
-    # (including /system/status and /system/threads) queues forever.
-    # That's the user-reported "all tabs spin forever" symptom.  64 is
-    # generous headroom; each thread is ~8 KB of stack so the cost is
-    # ~512 KB total, negligible.
-    try:
-        import anyio
-        limiter = anyio.to_thread.current_default_thread_limiter()
-        if limiter.total_tokens < 64:
-            limiter.total_tokens = 64
-            import logging as _logging
-            _logging.getLogger('app.startup').info(
-                'anyio threadpool widened to 64 tokens '
-                '(prevents /system/status spinning when locks are contested)',
-            )
-    except Exception:
-        pass
-    try:
-        # Own the quote-cache write-behind worker through FastAPI's
-        # lifecycle. Import-time startup created an unmanaged writer in
-        # reload/watch processes and could outlive application shutdown.
-        from app.services.maintenance_service import start_maintenance_thread
-        start_maintenance_thread()
-    except Exception as exc:
-        logging.getLogger('app.maintenance').warning(
-            'quote-cache maintenance startup failed: %s', exc,
-        )
-    start_warmer()
-    if settings.memory_cache_warmup_enabled:
-        try:
-            import asyncio as _asyncio
-            import random
-            from app.services.quote_cache import warm_quote_cache
-
-            async def _warm_quote_disk_cache():
-                jitter = max(0, settings.memory_cache_warmup_jitter_seconds)
-                if jitter:
-                    await _asyncio.sleep(random.uniform(0, jitter))
-                # Local recovery has an explicit low rate. It cannot trigger
-                # providers and tier-aware RAM admission on quote reads keeps
-                # foreground/Tier-1 entries ahead of this background work.
-                loaded = await _asyncio.to_thread(
-                    warm_quote_cache, rate_limit_per_second=10.0,
-                )
-                logging.getLogger('app.quote_cache').info(
-                    'cold-start quote-cache recovery loaded %d shards', loaded,
-                )
-
-            app.state._quote_cache_warmup_task = _asyncio.create_task(
-                _warm_quote_disk_cache()
-            )
-        except Exception as exc:
-            logging.getLogger('app.quote_cache').warning(
-                'cold-start quote-cache recovery failed to schedule: %s', exc,
-            )
-    # Phase 24: cold-start daily-history pre-warm.  Each cold launch otherwise
-    # has to lazily fetch ~7,200 90-day OHLCV blobs during the first scan
-    # sweep, which dominates first-sweep wall time.  We enqueue every
-    # symbol in the active universe into the bounded prefetch pool on
-    # startup; the 10-worker pool drains it in the background at ~10
-    # symbols/sec (throttled).  After ~12 min the cache is warm for the
-    # entire universe and the scoring loop stops hitting the network for
-    # daily history.
-    #
-    # Skip the prewarm when `PREFETCH_DAILY_HISTORY=0` (lets the user
-    # disable it on memory-constrained machines).
-    if settings.memory_cache_warmup_enabled and os.environ.get('PREFETCH_DAILY_HISTORY', '1') != '0':
-        try:
-            import asyncio as _asyncio
-            import random
-            from app.services.universe_service import load_universe
-            from app.services.daily_history_service import prefetch_daily_history
-            stock_uni = load_universe('stocks') or []
-            crypto_uni = load_universe('crypto') or []
-            async def _enqueue_history_warmup():
-                jitter = max(0, settings.memory_cache_warmup_jitter_seconds)
-                if jitter:
-                    await _asyncio.sleep(random.uniform(0, jitter))
-                queued = 0
-                for row in [*stock_uni, *crypto_uni]:
-                    sym = row.get('symbol') if isinstance(row, dict) else None
-                    if sym:
-                        prefetch_daily_history(sym)
-                        queued += 1
-                _log.getLogger('app.daily_history').info(
-                    'cold-start prewarm: enqueued %d symbols (stocks=%d crypto=%d) for background fetch',
-                    queued, len(stock_uni), len(crypto_uni),
-                )
-            _asyncio.create_task(_enqueue_history_warmup())
-            import logging as _log
-            _log.getLogger('app.daily_history').info('cold-start prewarm scheduled with up to %ds jitter', settings.memory_cache_warmup_jitter_seconds)
-        except Exception as exc:
-            import logging as _log
-            _log.getLogger('app.daily_history').warning(
-                'cold-start prewarm failed: %s', exc,
-            )
-
-    # Regulatory monitor: initialize SQLite + signal index refresher in every
-    # process.  The HEAVY scheduler loop (which fires the 7,000-ticker SEC
-    # autoscan) is now off by default — set REGULATORY_INPROCESS=1 to keep
-    # the legacy single-process behavior, OR run `start_regulatory.{bat,sh}`
-    # to launch a separate decoupled writer process.  See
-    # `app/regulatory/standalone_runner.py` for the rationale.
-    import asyncio as _asyncio
-    try:
-        from app.regulatory.db.database import init_db as _reg_init_db
-        from app.regulatory.services.cik_lookup_service import initialize as _reg_init_cik
-        await _reg_init_db()
-        # Load the SEC ticker→CIK map in the background so the universe auto-scan
-        # has it ready when the scheduler kicks off. We don't await it here
-        # because it can take a few seconds on cold start.
-        _asyncio.create_task(_reg_init_cik())
-
-        regulatory_inprocess = os.environ.get('REGULATORY_INPROCESS', '0') == '1'
-        if regulatory_inprocess:
-            from app.regulatory.services.monitor_service import (
-                start_scheduler as _reg_start_scheduler,
-                stop_scheduler as _reg_stop_scheduler,
-            )
-            await _reg_start_scheduler()
-            app.state._reg_stop_scheduler = _reg_stop_scheduler
-            import logging as _log
-            _log.getLogger('app.regulatory').info(
-                'regulatory scheduler running IN-PROCESS (REGULATORY_INPROCESS=1)'
-            )
-        else:
-            app.state._reg_stop_scheduler = None
-            import logging as _log
-            _log.getLogger('app.regulatory').info(
-                'regulatory scheduler decoupled — start `start_regulatory.{bat,sh}` '
-                'separately to enable the SEC autoscan writer. Main app will read '
-                'from `data/regulatory.db` only.'
-            )
-        # Signal-index refresher always runs (it just reads from SQLite — cheap).
-        app.state._reg_signal_task = _asyncio.create_task(_signal_index_refresher())
-    except Exception as exc:
-        import logging as _log
-        _log.getLogger('app.regulatory').exception('regulatory startup failed: %s', exc)
-        app.state._reg_stop_scheduler = None
-        app.state._reg_signal_task = None
-
-    # Phase 26.10: ensure every backend boot publishes a fresh randomized
-    # trycloudflare URL. If the launcher (start.sh/start.bat) already
-    # spawned cloudflared, we'll detect the URL within the grace period
-    # and do nothing. If not (e.g. direct uvicorn launch), we spawn one
-    # ourselves so /api/public-url always has a working public link.
-    try:
-        from app.routes.public_url_admin import ensure_public_url_on_startup
-        await ensure_public_url_on_startup()
-    except Exception as exc:
-        import logging as _log
-        _log.getLogger('app.public_url').warning(
-            'startup tunnel auto-refresh failed to schedule: %s', exc,
-        )
-    yield
-    stop_warmer()
-    try:
-        task = getattr(app.state, '_quote_cache_warmup_task', None)
-        if task and not task.done():
-            task.cancel()
-    except Exception:
-        pass
-    try:
-        # Stop the sole periodic cache writer before the final bounded
-        # checkpoint so no older maintenance snapshot can race shutdown.
-        from app.services.maintenance_service import stop_maintenance_thread
-        stop_maintenance_thread()
-    except Exception:
-        pass
-    try:
-        if getattr(app.state, '_reg_stop_scheduler', None):
-            await app.state._reg_stop_scheduler()
-    except Exception:
-        pass
-    try:
-        task = getattr(app.state, '_reg_signal_task', None)
-        if task and not task.done():
-            task.cancel()
-    except Exception:
-        pass
-    try:
-        # Phase 21: drain the shared regulatory http pool cleanly on shutdown.
-        from app.regulatory.services.http_client import close_all as _reg_http_close
-        await _reg_http_close()
-    except Exception:
-        pass
-    try:
-        # Drain a bounded best-effort set after maintenance has stopped.
-        # The quote cache intentionally does not create atexit/per-write
-        # workers; remaining dirty data stays available until process exit.
-        from app.services.quote_cache import flush_now as _qc_flush
-        _qc_flush()
-    except Exception:
-        pass
+        yield
+    finally:
+        await _stop_background_services(app)
 
 
 app = FastAPI(title='Market Refinement Dashboard', lifespan=lifespan)
@@ -562,15 +748,10 @@ except Exception as exc:
 
 # Phase 22: user-saved prediction tracker.  Persists generated forecasts
 # to a small SQLite DB (data/saved_predictions.db) and auto-evaluates
-# them when their expiration date passes.  Mounted under /api/predictions/*.
+# them when their expiration date passes (the lifespan creates the schema
+# and starts the evaluator).  Mounted under /api/predictions/*.
 try:
     from app.routes.prediction_tracker import router as prediction_tracker_router
-    from app.services.prediction_tracker_service import (
-        init_db as _pt_init_db,
-        start_evaluator as _pt_start_evaluator,
-    )
-    _pt_init_db()
-    _pt_start_evaluator()
     app.include_router(prediction_tracker_router)
 
     @app.get('/predictions.html')
@@ -617,13 +798,12 @@ try:
 except Exception as exc:
     _record_mount_error('public_url_admin+admin', exc, logger='app.maintenance')
 
-# Cache deduplication subsystem: admin/debug endpoints + non-blocking
-# startup audit pass (reaction clustering / options chain / daily history).
+# Cache deduplication subsystem: admin/debug endpoints (the lifespan runs
+# the startup audit pass over reaction clustering / options chain / daily
+# history).
 try:
     from app.routes.cache_admin import router as cache_admin_router
-    from app.services.cache_dedupe_service import start_startup_audit
     app.include_router(cache_admin_router)
-    start_startup_audit()
 except Exception as exc:
     _record_mount_error('cache_admin', exc, logger='app.cache_dedupe')
 
@@ -680,137 +860,26 @@ try:
 except Exception as exc:
     _record_mount_error('blacklist', exc, logger='app.blacklist')
 
-# Phase 16: clear any stale failure-cooldowns for crypto -USD symbols so
-# the new CryptoCompare daily-history fallback gets a chance to fill the
-# ~90% warming gap on cryptocompare-sourced rows.
-try:
-    from app.services.daily_history_service import invalidate_failed_crypto
-    invalidate_failed_crypto()
-except Exception as exc:
-    logging.getLogger('app.startup').warning('invalidate_failed_crypto failed: %s', exc)
-
 # Phase 12: server-side broadcast snapshot.  Mount the /api/scan/snapshot
-# endpoint AND launch the single background scan loop so secondary devices
-# (phones, tablets, other laptops) just mirror what the host already scored.
-#
-# In production (start.bat / start.sh) uvicorn runs without --reload, so
-# this module is imported exactly once and `start_scan_loop()` spawns one
-# scanner thread.  In dev with --reload uvicorn imports the module in both
-# the watcher and the worker processes; each call to start_scan_loop()
-# spawns its own thread, but the `_loop_started` flag inside the helper
-# guarantees no double-spawn within the same interpreter.  The watcher's
-# thread does nothing useful (no requests reach the watcher) but is also
-# harmless.
+# endpoint; the lifespan starts the single background scan loop behind it
+# so secondary devices (phones, tablets, other laptops) just mirror what
+# the host already scored.
 try:
     from app.routes.snapshot import router as snapshot_router
     app.include_router(snapshot_router)
-    from app.services.snapshot_store import start_scan_loop
-    start_scan_loop()
 except Exception as exc:
     _record_mount_error('snapshot', exc, logger='app.snapshot')
 
-# Phase 26.39: leveraged-variant-only top-10 priority lane.  Gated
-# internally by `is_leveraged_variant()` — the main-app build is a
-# no-op because the variant.json marker is not present.  Started after
-# the main scan loop so the top-10 lane never wins a race during cold
-# boot.
+# Phase 28: Tiered Universe Architecture.  Mount the tier-status and
+# watchlist routes; the lifespan starts the tier services and scanners.
 try:
-    from app.services.top10_priority_service import start_top10_priority_lane
-    started = start_top10_priority_lane(interval_seconds=2.0, top_n=10)
-    if started:
-        import logging as _log
-        _log.getLogger('app.startup').info(
-            'leveraged-variant: top-10 priority lane ACTIVE (2 s cadence)'
-        )
-except Exception as exc:
-    import logging as _log
-    _log.getLogger('app.startup').exception(
-        'leveraged-variant: top-10 priority lane failed to start: %s', exc,
-    )
-
-# Phase 26.46: disk-based wedge watchdog. Writes
-# data/wedge_watchdog.json every 30 s with full thread stacks + meta
-# + process health.  When the backend wedges, the file's timestamp
-# freezes and the contained stacks are the deadlock snapshot —
-# readable from disk without needing the HTTP layer to be alive.
-try:
-    from app.services.wedge_watchdog import start_wedge_watchdog
-    start_wedge_watchdog()
-    import logging as _log
-    _log.getLogger('app.startup').info(
-        'wedge watchdog ACTIVE -> data/wedge_watchdog.json (30 s cadence)'
-    )
-except Exception as exc:
-    import logging as _log
-    _log.getLogger('app.startup').exception(
-        'wedge watchdog failed to start: %s', exc,
-    )
-
-# Kick off background NASDAQ canonical-listing refresh on startup
-try:
-    from app.services.universe_extras import refresh_nasdaq_in_background
-    refresh_nasdaq_in_background()
-except Exception as exc:
-    logging.getLogger('app.startup').warning('NASDAQ listing refresh failed to start: %s', exc)
-
-# Phase 28: Tiered Universe Architecture
-# Initialise supporting services first, then start each scanner tier.
-try:
-    import logging as _log
-    _tier_log = _log.getLogger('app.startup')
-
-    # 1. GPU detection (must run before Tier 3 scanner so it knows the interval).
-    from app.services.gpu_acceleration import initialize as _gpu_init
-    _gpu_init()
-
-    # 2. Tier cache store (starts disk-flush daemon thread).
-    from app.services.tier_cache_store import initialize as _tc_init
-    _tc_init()
-
-    # 3. Tier manager (loads persisted state, starts flush thread).
-    from app.services.tier_manager import initialize as _tm_init, seed_universe
-    _tm_init()
-    # Seed all universe symbols into Tier 3 on first start (no-op for symbols
-    # that already have an assignment from the persisted state).
-    for _mkt in ('stocks', 'crypto'):
-        try:
-            seed_universe(_mkt)
-        except Exception as _seed_exc:  # noqa: BLE001
-            _tier_log.warning('tier_manager: seed_universe(%s) failed: %s', _mkt, _seed_exc)
-
-    # 4. Resilience watchdog.
-    from app.services.tier_resilience import start_watchdog
-    start_watchdog()
-
-    # 5. Restore watchlist pins into tier_manager.
-    try:
-        from app.services.watchlist_service import restore_pins_to_tier_manager
-        restore_pins_to_tier_manager()
-    except Exception as _pin_exc:  # noqa: BLE001
-        _tier_log.warning('watchlist_service: restore_pins failed: %s', _pin_exc)
-
-    # 6. Start scanner tiers.
-    from app.services.tier_1_active_scanner import start_tier1_scanner
-    from app.services.tier_2_monitor_scanner import start_tier2_scanner
-    from app.services.tier_3_background_scanner import start_tier3_scanner
-
-    _t1_started = start_tier1_scanner()
-    _t2_started = start_tier2_scanner()
-    _t3_started = start_tier3_scanner()
-    _tier_log.info(
-        'tiered scanner: T1=%s T2=%s T3=%s',
-        'ACTIVE' if _t1_started else 'skipped',
-        'ACTIVE' if _t2_started else 'skipped',
-        'ACTIVE' if _t3_started else 'skipped',
-    )
-
-    # 7. Mount tier-status and watchlist routes.
     from app.routes.tier_status import router as tier_status_router
     app.include_router(tier_status_router)
     from app.routes.watchlist import router as watchlist_router, symbol_router
     app.include_router(watchlist_router)
     app.include_router(symbol_router)
-    _tier_log.info('tiered scanner: routes mounted (/api/tier-status, /api/watchlist, /api/symbol)')
-
+    logging.getLogger('app.startup').info(
+        'tiered scanner: routes mounted (/api/tier-status, /api/watchlist, /api/symbol)',
+    )
 except Exception as _tier_exc:
     _record_mount_error('tiered_scanner', _tier_exc, logger='app.startup')

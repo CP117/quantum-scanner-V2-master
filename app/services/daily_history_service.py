@@ -59,6 +59,8 @@ from typing import Any
 
 import pandas as pd
 
+from app.services import runtime
+
 # The canonical resident frame is never handed to callers directly.  Pandas
 # Copy-on-Write keeps shallow views cheap on cache hits while isolating any
 # accidental caller mutation from the shared history data.
@@ -110,16 +112,26 @@ from concurrent.futures import ThreadPoolExecutor, TimeoutError as _FutureTimeou
 # at most _MAX_INFLIGHT threads: a call still queued when its caller gives
 # up is cancelled.
 _YF_HISTORY_TIMEOUT_SECONDS = 20.0
-_YF_HISTORY_EXECUTOR = ThreadPoolExecutor(
+# Phase 5: the wait for a history() result is cut into slices this long so
+# a shutdown stops waiting within one slice.
+_YF_HISTORY_WAIT_SLICE_SECONDS = 0.5
+_YF_HISTORY_EXECUTOR = runtime.REGISTRY.register_executor('dh-yf-history', ThreadPoolExecutor(
     max_workers=_MAX_INFLIGHT, thread_name_prefix='dh-yf-history',
-)
+))
 
 _PREFETCH_QUEUE_MAX = 5000
 _PREFETCH_WORKERS = 10
+# Phase 5: the prefetch workers are registry services dh-worker-0..9 that
+# share this stop event. They used to be ten never-ending tasks on a
+# ThreadPoolExecutor, which Python waits for at exit, so the process could
+# not exit after Ctrl+C.
+PREFETCH_WORKER_PREFIX = 'dh-worker'
+_PREFETCH_STOP = threading.Event()
+_PREFETCH_POLL_SECONDS = 1.0
 _prefetch_q: "queue.Queue[str]" = queue.Queue(maxsize=_PREFETCH_QUEUE_MAX)
 _prefetch_seen_lock = Lock()
 _prefetch_seen: set[str] = set()  # already-enqueued symbols (in-flight or done)
-_prefetch_pool: ThreadPoolExecutor | None = None
+_prefetch_start_lock = Lock()
 _prefetch_started = False
 
 _lock = Lock()
@@ -164,6 +176,7 @@ _stats = {
     'serializer': 'orjson' if _HAS_ORJSON else 'stdlib-json',
     'async_flushes': 0,            # backgrounded flushes
     'yf_history_timeouts': 0,      # Phase 4: history() calls given up on
+    'prefetch_errors': 0,          # Phase 5: prefetch fetches that raised
 }
 
 # Phase 26.33: per-symbol cache of the already-serialized records list.
@@ -225,35 +238,65 @@ def _shard_path(shard_key: str) -> Path:
     return _SHARD_DIR / f'{shard_key}.json'
 
 
-def _prefetch_worker():
-    """Drain the prefetch queue forever, one symbol at a time per worker.
+def _prefetch_worker(index: int = 0) -> None:
+    """Drain the prefetch queue one symbol at a time until shutdown.
 
     Uses blocking=True so the worker sleeps at the throttle gap instead of
-    dropping the work as a "throttle_skip"."""
-    while True:
+    dropping the work as a "throttle_skip". The queue is polled every
+    _PREFETCH_POLL_SECONDS so the stop event is seen promptly; symbols
+    still queued at shutdown are dropped.
+    """
+    name = f'{PREFETCH_WORKER_PREFIX}-{index}'
+    while not _PREFETCH_STOP.is_set():
+        runtime.REGISTRY.heartbeat(name)
         try:
-            sym = _prefetch_q.get(timeout=60)
+            sym = _prefetch_q.get(timeout=_PREFETCH_POLL_SECONDS)
         except queue.Empty:
             continue
         try:
-            get_daily_history(sym, allow_fetch=True, blocking=True)
-        except Exception:
-            pass
+            if not _PREFETCH_STOP.is_set():
+                get_daily_history(sym, allow_fetch=True, blocking=True)
+        except Exception as exc:  # noqa: BLE001 - counted; the worker keeps draining
+            with _lock:
+                _stats['prefetch_errors'] += 1
+            log.debug('daily_history prefetch failed for %s: %s: %s', sym, type(exc).__name__, exc)
         finally:
             _prefetch_q.task_done()
 
 
 def _ensure_prefetch_pool_running() -> None:
-    global _prefetch_pool, _prefetch_started
+    """Start the prefetch workers on first use. Nothing starts once shutdown began."""
+    global _prefetch_started
     if _prefetch_started:
         return
-    _prefetch_started = True
-    _prefetch_pool = ThreadPoolExecutor(
-        max_workers=_PREFETCH_WORKERS, thread_name_prefix='dh-worker'
-    )
-    for _ in range(_PREFETCH_WORKERS):
-        _prefetch_pool.submit(_prefetch_worker)
+    with _prefetch_start_lock:
+        if _prefetch_started or runtime.stopping():
+            return
+        for index in range(_PREFETCH_WORKERS):
+            runtime.REGISTRY.start(
+                f'{PREFETCH_WORKER_PREFIX}-{index}', _prefetch_worker,
+                args=(index,), stop_event=_PREFETCH_STOP,
+            )
+        _prefetch_started = True
     log.info('daily_history: prefetch pool started with %d workers', _PREFETCH_WORKERS)
+
+
+def stop_prefetch_workers(timeout: float = 5.0) -> bool:
+    """Stop the prefetch workers; True when all ended within *timeout*.
+
+    The next prefetch_daily_history() call starts them again (tests use
+    this; shutdown goes through runtime.REGISTRY.stop_all instead).
+    """
+    global _prefetch_started
+    _PREFETCH_STOP.set()
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    stopped = True
+    for index in range(_PREFETCH_WORKERS):
+        remaining = max(0.0, deadline - time.monotonic())
+        stopped = runtime.REGISTRY.stop(f'{PREFETCH_WORKER_PREFIX}-{index}', remaining) and stopped
+    with _prefetch_start_lock:
+        _prefetch_started = False
+    return stopped
 
 
 def stats_snapshot() -> dict[str, int]:
@@ -572,6 +615,11 @@ def _flush_disk(force: bool = False) -> None:
     now = time.time()
     if not _dirty_shards:
         return
+    if runtime.stopping():
+        # Shutdown writes the dirty shards once, synchronously, in
+        # flush_for_shutdown(); a daemon thread started now could be cut
+        # off mid-write when the process exits.
+        return
     if not force and (now - _last_disk_flush) < _DISK_FLUSH_INTERVAL:
         return
     _last_disk_flush = now
@@ -587,6 +635,20 @@ def _flush_disk(force: bool = False) -> None:
     ).start()
     with _lock:
         _stats['async_flushes'] += 1
+
+
+def flush_for_shutdown(timeout: float = 5.0) -> None:
+    """Final synchronous flush at shutdown.
+
+    Waits up to *timeout* for a background flush that is still writing,
+    then writes every shard that is still dirty.
+    """
+    acquired = _flush_lock.acquire(timeout=max(0.0, float(timeout)))
+    if acquired:
+        _flush_lock.release()
+    else:
+        log.warning('daily_history: a background flush is still running after %.1f s', timeout)
+    _flush_disk_sync(force_log=True)
 
 
 def _flush_disk_sync(force_log: bool = False) -> None:
@@ -900,6 +962,8 @@ def get_daily_history(
                 _last_request_ts = now
                 _stats['attempts'] += 1
                 break
+        if runtime.stopping():
+            return None
         # Sleep outside the lock so other workers can proceed.
         time.sleep(min(0.2, wait_s))
 
@@ -933,6 +997,45 @@ def _fetch_daily_history(
             _last_request_ts = _now()
             _stats['attempts'] += 1
 
+    # Phase 5: the in-flight slot is released in a finally, so an exception
+    # anywhere below (or the early return at shutdown) cannot leak it.
+    try:
+        return _fetch_and_store(
+            sym, provider_id, interval, period, adjustment_mode, session,
+        )
+    finally:
+        with _lock:
+            _inflight = max(0, _inflight - 1)
+
+
+def _wait_for_history(fut) -> Any:
+    """The history() result, waiting up to _YF_HISTORY_TIMEOUT_SECONDS.
+
+    Raises concurrent.futures.TimeoutError on timeout. Waits in short
+    slices and returns None as soon as shutdown begins.
+    """
+    deadline = time.monotonic() + _YF_HISTORY_TIMEOUT_SECONDS
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise _FutureTimeout()
+        try:
+            return fut.result(timeout=min(_YF_HISTORY_WAIT_SLICE_SECONDS, remaining))
+        except _FutureTimeout:
+            if runtime.stopping():
+                fut.cancel()
+                return None
+
+
+def _fetch_and_store(
+    sym: str,
+    provider_id: str | None,
+    interval: str,
+    period: str,
+    adjustment_mode: str,
+    session: str,
+) -> Any:
+    """The fetch, the CryptoCompare fallback and the cache writes (slot already held)."""
     df = None
     source_id = provider_id or 'yfinance'
     if provider_id in (None, 'yfinance'):
@@ -948,7 +1051,7 @@ def _fetch_daily_history(
                 )
             )
             try:
-                df = _fut.result(timeout=_YF_HISTORY_TIMEOUT_SECONDS)
+                df = _wait_for_history(_fut)
             except _FutureTimeout:
                 _fut.cancel()
                 with _lock:
@@ -968,6 +1071,10 @@ def _fetch_daily_history(
             with _lock:
                 _stats['errors'] += 1
             df = None
+
+    if runtime.stopping():
+        # Shutting down: no fallback fetch, no failure cooldown, no cache write.
+        return None
 
     # Phase 16: CryptoCompare fallback for the crypto tail.
     if (df is None or getattr(df, 'empty', True)) and sym.upper().endswith('-USD') and provider_id in (None, 'cryptocompare'):
@@ -996,7 +1103,6 @@ def _fetch_daily_history(
         except Exception:  # noqa: BLE001
             pass
     with _lock:
-        _inflight = max(0, _inflight - 1)
         if interval == _DEFAULT_INTERVAL and period == _DEFAULT_PERIOD and adjustment_mode == _DEFAULT_ADJUSTMENT_MODE and session == _DEFAULT_SESSION:
             _cache[sym] = (_now(), df)
         # Phase 26.60: enforce LRU cap. Newly-inserted entry is already
@@ -1037,7 +1143,7 @@ def prefetch_daily_history(symbol: str) -> None:
     sitting in the queue, so the queue never fills with no-op work.
     """
     sym = (symbol or '').upper()
-    if not sym:
+    if not sym or runtime.stopping():
         return
     # Preserve Tier 1/2 refresh capacity when the shared cache approaches its
     # per-worker budget. Tier 3 can be re-queued after maintenance frees space.
@@ -1096,7 +1202,7 @@ def await_prefetch_for_batch(symbols: list[str], timeout: float = 8.0) -> int:
 
     deadline = _now() + max(0.1, float(timeout))
     resolved_count = 0
-    while pending and _now() < deadline:
+    while pending and _now() < deadline and not runtime.stopping():
         # Snapshot the cache + fail set atomically, then prune `pending`.
         with _lock:
             done_here = {s for s in pending if s in _cache or s in _fail_until}

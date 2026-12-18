@@ -49,6 +49,8 @@ from pathlib import Path
 from threading import Lock
 from typing import Any
 
+from app.services import runtime
+
 log = logging.getLogger('app.maintenance')
 
 
@@ -416,7 +418,7 @@ def prune_databases() -> dict:
 # ---------------------------------------------------------------------------
 # Background loop
 # ---------------------------------------------------------------------------
-_thread: threading.Thread | None = None
+MAINTENANCE_THREAD_NAME = 'maintenance-loop'
 _thread_stop = threading.Event()
 
 
@@ -479,13 +481,14 @@ def _loop() -> None:
                     try:
                         from app.services.tier_cache_store import flush_tier3_summaries
                         flush_tier3_summaries()
-                    except Exception:
-                        log.debug('Tier 3 emergency flush failed', exc_info=True)
+                    except Exception as exc:  # noqa: BLE001 - relief below still runs
+                        log.warning('Tier 3 emergency flush failed: %s: %s', type(exc).__name__, exc)
                     try:
                         from app.services.tier_cache_policy import relieve_emergency_pressure
                         emergency_relief = relieve_emergency_pressure()
-                    except Exception:
-                        log.debug('Tier 3 emergency cache relief failed', exc_info=True)
+                    except Exception as exc:  # noqa: BLE001 - the next prune tick retries
+                        log.warning('Tier 3 emergency cache relief failed: %s: %s',
+                                    type(exc).__name__, exc)
                 with _state_lock:
                     _state['memory_cache_prunes'] += 1
                     _state['last_memory_cache_prune_utc'] = _utc_now_iso()
@@ -507,32 +510,23 @@ def _loop() -> None:
                 first_db_prune_due = 0  # consumed
         except Exception as exc:  # noqa: BLE001
             log.exception('maintenance loop tick crashed: %s', exc)
+        runtime.REGISTRY.heartbeat(MAINTENANCE_THREAD_NAME)
         # Quote persistence needs a short cadence for its debounce window;
         # Event.wait still makes shutdown prompt without an extra thread.
         _thread_stop.wait(QUOTE_CACHE_FLUSH_TICK_SECONDS)
 
 
-def start_maintenance_thread() -> None:
-    """Idempotent: starts the background maintenance loop once."""
-    global _thread
-    if _thread and _thread.is_alive():
-        return
-    _thread_stop.clear()
+def start_maintenance_thread() -> runtime.ServiceHandle:
+    """Idempotent: starts the background maintenance loop once; returns its handle."""
+    if runtime.REGISTRY.is_running(MAINTENANCE_THREAD_NAME):
+        return runtime.REGISTRY.get(MAINTENANCE_THREAD_NAME)
     with _state_lock:
         _state['started_at_utc'] = _utc_now_iso()
-    _thread = threading.Thread(
-        target=_loop,
-        name='maintenance-loop',
-        daemon=True,
-    )
-    _thread.start()
+    return runtime.REGISTRY.start(MAINTENANCE_THREAD_NAME, _loop, stop_event=_thread_stop)
 
 
 def stop_maintenance_thread() -> None:
-    _thread_stop.set()
-    thread = _thread
-    if thread and thread.is_alive() and thread is not threading.current_thread():
-        thread.join(timeout=max(1.0, QUOTE_CACHE_FLUSH_TICK_SECONDS * 4))
+    runtime.REGISTRY.stop(MAINTENANCE_THREAD_NAME, max(1.0, QUOTE_CACHE_FLUSH_TICK_SECONDS * 4))
 
 
 # ---------------------------------------------------------------------------

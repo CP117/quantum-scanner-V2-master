@@ -44,6 +44,8 @@ import time
 from collections import OrderedDict
 from typing import Any, Iterable
 
+from app.services import runtime
+
 log = logging.getLogger('app.snapshot')
 
 
@@ -1048,8 +1050,15 @@ def _evict_if_oversized(market: str, bucket: dict[str, dict]) -> int:
     return over
 
 
-_loop_started = False
-_loop_started_lock = threading.Lock()
+# Phase 5: the scan loop is the registry service 'snapshot-scanner'; its
+# waits use this event, so a shutdown ends it within one wait.
+SCAN_THREAD_NAME = 'snapshot-scanner'
+SNAP_WORKER_EXECUTOR_NAME = 'snap-worker'
+_SCAN_STOP = threading.Event()
+
+
+def _scan_stopping() -> bool:
+    return _SCAN_STOP.is_set() or runtime.stopping()
 
 
 # Phase 26.60: abandoned-pool reaper for the snapshot watchdog.
@@ -1130,6 +1139,8 @@ def _sweep_one_batch(market: str) -> None:
     # universe toggles regardless of build variant.
     if market == 'crypto' and not is_crypto_active():
         return
+    if _scan_stopping():
+        return
 
     # Atomic claim: increment the per-market batch counter inside the lock
     # so two parallel workers always get different batch indices.
@@ -1192,6 +1203,11 @@ def _sweep_one_batch(market: str) -> None:
 
     limit = _BATCH_LIMIT_CRYPTO if market == 'crypto' else _BATCH_LIMIT_STOCKS
     envelope = get_results_batch(batch=batch_idx, limit=limit, market=market)
+    if _scan_stopping():
+        # Scoring returns early once shutdown begins, so these rows may be
+        # partial: keep the snapshot as it was and don't mark the batch
+        # completed.
+        return
     rows = envelope.get('results') or []
     if rows:
         upsert_rows(market, rows)
@@ -1266,10 +1282,12 @@ def _scan_loop_target() -> None:
         _POOL_SIZE = _PARALLEL_WORKERS * 2
 
         def _new_pool() -> _Tpe:
-            return _Tpe(
+            # Registered so shutdown cancels its queued batches; a watchdog
+            # rebuild registers the new pool under the same name.
+            return runtime.REGISTRY.register_executor(SNAP_WORKER_EXECUTOR_NAME, _Tpe(
                 max_workers=_POOL_SIZE,
                 thread_name_prefix='snap-worker',
-            )
+            ))
 
         pool: _Tpe | None = _new_pool()
     else:
@@ -1329,8 +1347,43 @@ def _scan_loop_target() -> None:
     # idle visibly when capacity frees up, long enough not to busy-loop.
     _SATURATED_POLL_S = 5.0
 
-    while True:
+    try:
+        _scan_loop_body(
+            pool, _new_pool if pool is not None else None, _on_done, _completion_lock,
+            _last_completion_mono, _completions_total, _in_flight_ids,
+            _WATCHDOG_STALL_S, _MAX_IN_FLIGHT, _SATURATED_POLL_S,
+        )
+    finally:
+        _shutdown_snap_pools()
+        log.info('snapshot scan loop stopped')
+
+
+def _shutdown_snap_pools() -> None:
+    """Cancel queued batches on the current and abandoned snap-worker pools."""
+    current = runtime.REGISTRY.get_executor(SNAP_WORKER_EXECUTOR_NAME)
+    with _ABANDONED_SNAP_POOLS_LOCK:
+        pools = [p for _at, p in _ABANDONED_SNAP_POOLS]
+    if current is not None:
+        pools.append(current)
+    for p in pools:
+        try:
+            p.shutdown(wait=False, cancel_futures=True)
+        except Exception as exc:  # noqa: BLE001 - the other pools still shut down
+            log.warning('snapshot: snap-worker pool shutdown failed: %s: %s',
+                        type(exc).__name__, exc)
+
+
+def _scan_loop_body(
+    pool, _new_pool, _on_done, _completion_lock,
+    _last_completion_mono, _completions_total, _in_flight_ids,
+    _WATCHDOG_STALL_S, _MAX_IN_FLIGHT, _SATURATED_POLL_S,
+) -> None:
+    """The scan loop proper; returns once the stop event is set."""
+    while not _scan_stopping():
+        runtime.REGISTRY.heartbeat(SCAN_THREAD_NAME)
         for market in ('stocks', 'crypto'):
+            if _scan_stopping():
+                return
             try:
                 if pool is not None:
                     workers = _PARALLEL_WORKERS if market == 'stocks' else max(1, _PARALLEL_WORKERS - 1)
@@ -1360,7 +1413,7 @@ def _scan_loop_target() -> None:
                             'waiting %.1fs before next submission',
                             in_flight_now, _MAX_IN_FLIGHT, _SATURATED_POLL_S,
                         )
-                        time.sleep(_SATURATED_POLL_S)
+                        _SCAN_STOP.wait(_SATURATED_POLL_S)
 
                     # True-wedge detection: only fires if NO future has
                     # completed (success OR failure) for the entire stall
@@ -1422,15 +1475,16 @@ def _scan_loop_target() -> None:
                     )
             except Exception as exc:  # noqa: BLE001
                 log.warning('snapshot loop sweep failed (market=%s): %s', market, exc)
-                time.sleep(_LOOP_FAILURE_BACKOFF)
+                _SCAN_STOP.wait(_LOOP_FAILURE_BACKOFF)
                 continue
-            time.sleep(_INTER_BATCH_SLEEP)
-        time.sleep(_INTER_MARKET_SLEEP)
+            _SCAN_STOP.wait(_INTER_BATCH_SLEEP)
+        _SCAN_STOP.wait(_INTER_MARKET_SLEEP)
 
 
-def start_scan_loop() -> None:
-    """Idempotent.  Spawns the background scan loop on first call; subsequent
-    calls are no-ops.  Called from app startup.
+def start_scan_loop() -> runtime.ServiceHandle | None:
+    """Idempotent.  Starts the background scan loop on first call; later calls
+    return the running loop's handle.  Called from the app lifespan; returns
+    None when one of the guards below skips the loop.
 
     In production (`start.bat` / `start.sh` run uvicorn WITHOUT --reload) this
     module is imported exactly once in a single process and the loop runs
@@ -1445,7 +1499,6 @@ def start_scan_loop() -> None:
     like `multiprocessing.parent_process()` so the production-no-reload
     path always launches the loop.
     """
-    global _loop_started
     # `WATCHFILES_FORCE_POLLING` is unconditionally set by uvicorn's reloader.
     # When present, the *parent* (reloader) process has it; the worker child
     # inherits it too.  Better discriminator: uvicorn's reloader sets
@@ -1456,7 +1509,7 @@ def start_scan_loop() -> None:
     )
     if in_reload_parent:
         log.info('snapshot scan loop skipped (we are the --reload watcher parent)')
-        return
+        return None
     # Phase 26.31: don't launch the live scan loop under pytest.  The test
     # suite uses TestClient(app) which triggers the FastAPI lifespan and
     # thus this function.  A live scan loop pegs the test machine with
@@ -1479,14 +1532,17 @@ def start_scan_loop() -> None:
     force = os.environ.get('SNAPSHOT_FORCE_SCAN_LOOP') == '1'
     if in_pytest and not force:
         log.info('snapshot scan loop skipped (pytest detected; set SNAPSHOT_FORCE_SCAN_LOOP=1 to override)')
-        return
-    with _loop_started_lock:
-        if _loop_started:
-            return
-        _loop_started = True
-    t = threading.Thread(target=_scan_loop_target, name='snapshot-scanner', daemon=True)
-    t.start()
+        return None
+    if runtime.REGISTRY.is_running(SCAN_THREAD_NAME):
+        return runtime.REGISTRY.get(SCAN_THREAD_NAME)
+    handle = runtime.REGISTRY.start(SCAN_THREAD_NAME, _scan_loop_target, stop_event=_SCAN_STOP)
     log.info('snapshot scan loop thread launched (pid=%d)', os.getpid())
+    return handle
+
+
+def stop_scan_loop(timeout: float = 10.0) -> bool:
+    """Stop the scan loop; True when it ended within *timeout*."""
+    return runtime.REGISTRY.stop(SCAN_THREAD_NAME, timeout)
 
 
 # ---------------------------------------------------------------------------

@@ -25,8 +25,9 @@ interval is extended to once-daily to avoid pegging the CPU.
 Adaptive chunking
 -----------------
 Tier 3 symbols are processed in chunks of *_T3_BATCH_SIZE* (default 200).
-Between chunks the loop yields (``time.sleep(0.1)``) so other threads (Tier 1,
-Tier 2, HTTP handlers) stay responsive.
+Between chunks the loop yields (``_stop_event.wait(0.1)``, which also ends the
+pass on shutdown) so other threads (Tier 1, Tier 2, HTTP handlers) stay
+responsive.
 """
 from __future__ import annotations
 
@@ -34,14 +35,13 @@ import logging
 import threading
 import time
 
-from app.services import tier_manager, tier_resilience
+from app.services import runtime, tier_manager, tier_resilience
 from app.services.tier_manager import TIER_3
 
 log = logging.getLogger('app.tier3_scanner')
 
+SCANNER_THREAD_NAME = 'tier3-scanner'
 _stop_event = threading.Event()
-_thread: threading.Thread | None = None
-_thread_lock = threading.Lock()
 
 _T3_BATCH_SIZE = int(__import__('os').environ.get('TIER3_BATCH_SIZE', '200'))
 
@@ -82,12 +82,13 @@ def _tier3_loop(interval_seconds: float) -> None:
         _total_passes += 1
         _last_pass_duration_s = time.monotonic() - pass_start
         tier_resilience.heartbeat(3)
+        runtime.REGISTRY.heartbeat(SCANNER_THREAD_NAME)
 
         log.info(
             'tier3_scanner: pass %d complete — %.0f s, total_rescored=%d',
             _total_passes, _last_pass_duration_s, _total_rescored,
         )
-        time.sleep(max(60.0, interval_seconds - _last_pass_duration_s))
+        _stop_event.wait(max(60.0, interval_seconds - _last_pass_duration_s))
 
 
 def _run_full_pass(
@@ -171,7 +172,7 @@ def _run_full_pass(
         _total_rescored += len(rows)
 
         # Brief yield so Tier 1/2 and HTTP threads stay responsive.
-        time.sleep(0.1)
+        _stop_event.wait(0.1)
 
     # After a full pass, rebalance so score-driven promotions land promptly.
     try:
@@ -185,14 +186,16 @@ def _run_full_pass(
 # Start / stop
 # ---------------------------------------------------------------------------
 
-def start_tier3_scanner(interval_seconds: float | None = None) -> bool:
-    """Start the Tier 3 background scanner.  Idempotent."""
-    global _thread
+def start_tier3_scanner(interval_seconds: float | None = None) -> runtime.ServiceHandle | None:
+    """Start the Tier 3 background scanner; returns its handle, or None when skipped. Idempotent."""
     import sys, os
     in_pytest = ('PYTEST_CURRENT_TEST' in os.environ or 'pytest' in sys.modules)
     if in_pytest and os.environ.get('TIER3_FORCE_START') != '1':
         log.info('tier3_scanner: skipped under pytest')
-        return False
+        return None
+
+    if runtime.REGISTRY.is_running(SCANNER_THREAD_NAME):
+        return runtime.REGISTRY.get(SCANNER_THREAD_NAME)
 
     if interval_seconds is None:
         try:
@@ -206,26 +209,16 @@ def start_tier3_scanner(interval_seconds: float | None = None) -> bool:
         except Exception:  # noqa: BLE001
             interval_seconds = 3600.0
 
-    with _thread_lock:
-        if _thread is not None and _thread.is_alive():
-            return False
-        _stop_event.clear()
-        _thread = threading.Thread(
-            target=_tier3_loop,
-            args=(interval_seconds,),
-            name='tier3-scanner',
-            daemon=True,
-        )
-        _thread.start()
+    handle = runtime.REGISTRY.start(
+        SCANNER_THREAD_NAME, _tier3_loop, args=(interval_seconds,), stop_event=_stop_event,
+    )
     log.info('tier3_scanner: thread launched (interval=%.0fs)', interval_seconds)
-    return True
+    return handle
 
 
 def stop_tier3_scanner(timeout: float = 10.0) -> None:
     """Signal the Tier 3 scanner to stop and wait for *timeout* seconds."""
-    _stop_event.set()
-    if _thread is not None:
-        _thread.join(timeout=timeout)
+    runtime.REGISTRY.stop(SCANNER_THREAD_NAME, timeout)
 
 
 def get_status() -> dict:
@@ -236,7 +229,7 @@ def get_status() -> dict:
         GPU_AVAILABLE = False
     return {
         'tier': 3,
-        'running': _thread is not None and _thread.is_alive(),
+        'running': runtime.REGISTRY.is_running(SCANNER_THREAD_NAME),
         'last_full_pass_at': _last_full_pass_at or None,
         'total_passes': _total_passes,
         'total_rescored': _total_rescored,

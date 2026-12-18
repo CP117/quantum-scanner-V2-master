@@ -28,14 +28,13 @@ import logging
 import threading
 import time
 
-from app.services import tier_manager, tier_resilience
+from app.services import runtime, tier_manager, tier_resilience
 from app.services.tier_manager import TIER_2
 
 log = logging.getLogger('app.tier2_scanner')
 
+SCANNER_THREAD_NAME = 'tier2-scanner'
 _stop_event = threading.Event()
-_thread: threading.Thread | None = None
-_thread_lock = threading.Lock()
 
 _T2_BATCH_SIZE = int(__import__('os').environ.get('TIER2_BATCH_SIZE', '50'))
 
@@ -88,10 +87,11 @@ def _tier2_loop(interval_seconds: float) -> None:
         _last_tick_at = time.time()
         _total_ticks += 1
         tier_resilience.heartbeat(2)
+        runtime.REGISTRY.heartbeat(SCANNER_THREAD_NAME)
 
         elapsed = time.monotonic() - cycle_start
         sleep_time = max(1.0, interval_seconds - elapsed)
-        time.sleep(sleep_time)
+        _stop_event.wait(sleep_time)
 
 
 def _score_batch(
@@ -128,8 +128,8 @@ def _score_batch(
         except Exception as exc:  # noqa: BLE001
             log.debug('tier2_scanner: batch error (chunk %d): %s', i, exc)
             tier_resilience.record_error(2, str(exc))
-        # Small sleep between batches to respect provider quota.
-        time.sleep(0.2)
+        # Small pause between batches to respect provider quota.
+        _stop_event.wait(0.2)
     return rescored
 
 
@@ -137,14 +137,16 @@ def _score_batch(
 # Start / stop
 # ---------------------------------------------------------------------------
 
-def start_tier2_scanner(interval_seconds: float | None = None) -> bool:
-    """Start the Tier 2 scanner thread.  Idempotent."""
-    global _thread
+def start_tier2_scanner(interval_seconds: float | None = None) -> runtime.ServiceHandle | None:
+    """Start the Tier 2 scanner thread; returns its handle, or None when skipped. Idempotent."""
     import sys, os
     in_pytest = ('PYTEST_CURRENT_TEST' in os.environ or 'pytest' in sys.modules)
     if in_pytest and os.environ.get('TIER2_FORCE_START') != '1':
         log.info('tier2_scanner: skipped under pytest')
-        return False
+        return None
+
+    if runtime.REGISTRY.is_running(SCANNER_THREAD_NAME):
+        return runtime.REGISTRY.get(SCANNER_THREAD_NAME)
 
     if interval_seconds is None:
         try:
@@ -153,26 +155,16 @@ def start_tier2_scanner(interval_seconds: float | None = None) -> bool:
         except Exception:  # noqa: BLE001
             interval_seconds = 45.0
 
-    with _thread_lock:
-        if _thread is not None and _thread.is_alive():
-            return False
-        _stop_event.clear()
-        _thread = threading.Thread(
-            target=_tier2_loop,
-            args=(interval_seconds,),
-            name='tier2-scanner',
-            daemon=True,
-        )
-        _thread.start()
+    handle = runtime.REGISTRY.start(
+        SCANNER_THREAD_NAME, _tier2_loop, args=(interval_seconds,), stop_event=_stop_event,
+    )
     log.info('tier2_scanner: thread launched (interval=%.1fs)', interval_seconds)
-    return True
+    return handle
 
 
 def stop_tier2_scanner(timeout: float = 5.0) -> None:
     """Signal the Tier 2 scanner to stop and wait for *timeout* seconds."""
-    _stop_event.set()
-    if _thread is not None:
-        _thread.join(timeout=timeout)
+    runtime.REGISTRY.stop(SCANNER_THREAD_NAME, timeout)
 
 
 def get_status() -> dict:
@@ -180,7 +172,7 @@ def get_status() -> dict:
     from app.services.tier_cache_store import get_tier2_size
     return {
         'tier': 2,
-        'running': _thread is not None and _thread.is_alive(),
+        'running': runtime.REGISTRY.is_running(SCANNER_THREAD_NAME),
         'last_tick_at': _last_tick_at or None,
         'total_ticks': _total_ticks,
         'total_rescored': _total_rescored,
