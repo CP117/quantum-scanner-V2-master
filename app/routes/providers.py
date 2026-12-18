@@ -165,7 +165,9 @@ def _circuit_breaker_rows(provider_rows: list[dict], stooq_diag: dict) -> list[d
             'remaining_seconds': float(stooq_diag.get('circuit_remaining_seconds') or 0.0),
             'trip_count': int(stooq_diag.get('circuit_trip_count') or 0),
             'last_trip_utc': None,
-            'open_until_utc': None,
+            # Phase 2B: stats_snapshot() now reports the wall-clock reopen
+            # time (UTC midnight for a quota hit, the ladder step otherwise).
+            'open_until_utc': stooq_diag.get('circuit_reopens_at_utc') if circuit_open else None,
         })
     # Tripped circuits first, then by trip count desc.
     out.sort(key=lambda r: (r['state'] != 'open', -r.get('trip_count', 0), r['provider']))
@@ -223,11 +225,17 @@ def _options_chain_provider_rows(options_stats: dict, generic_provider_stats: di
             })
         return row
 
-    out.append(_row(
+    cboe_row = _row(
         'CBOE delayed quotes', 'primary',
         'cboe_attempts', 'cboe_hits', 'cboe_misses', 'cboe_errors',
         cb_row=cboe_cb,
-    ))
+    )
+    try:
+        from app.services.providers import cboe_options_provider as _cboe
+        cboe_row['fetch_limit'] = _cboe.fetch_budget_snapshot()
+    except Exception:  # noqa: BLE001 - the status page must still render
+        pass
+    out.append(cboe_row)
     out.append(_row(
         'Yahoo Finance (yfinance)', 'fallback',
         'yahoo_attempts', 'yahoo_hits', 'yahoo_misses', 'yahoo_errors',
@@ -262,7 +270,7 @@ def _classify_health(calls: int, hits: int, errors: int,
 # Providers that auto-skip when no API key is configured. The UI uses
 # this to render them as 'idle' rather than 'critical' so a missing key
 # doesn't paint the row red.
-_KEY_GATED_PROVIDERS = {'finnhub', 'alphavantage', 'fmp', 'polygon', 'tiingo'}
+_KEY_GATED_PROVIDERS = {'finnhub', 'alphavantage', 'fmp', 'polygon', 'tiingo', 'stooq'}
 
 
 def _api_keys_configured() -> dict:

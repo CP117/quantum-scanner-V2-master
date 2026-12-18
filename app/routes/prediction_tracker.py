@@ -60,8 +60,9 @@ async def list_saved_predictions(
 ):
     """Return up to `limit` saved predictions, newest first.
 
-    `source='auto_scan'` restricts to systematically-logged scanner
-    predictions (unbiased sample); `source='user'` restricts to
+    `source='auto_scan'` restricts to scanner-logged predictions
+    (ranked and random-slice origins are available per row);
+    `source='user'` restricts to
     manually-saved picks (selection-biased -- see `accuracy_stats`
     docstring). Omit for both.
     """
@@ -98,12 +99,9 @@ async def saved_prediction_accuracy(
     IMPORTANT: manually-saved ('user') picks are selection-biased -- a
     person tends to save forecasts that already look promising, so
     their hit rate is not a fair read on the scanner's real accuracy.
-    Only 'auto_scan' rows (logged automatically by the warmer loop for
-    every symbol it scores, with no human curation) give an honest
-    number. When `source` is omitted, the response's top-level stats
-    are blended across both and should be treated as informational
-    only -- use `by_source.auto_scan` for the real accuracy read, or
-    pass `?source=auto_scan` to get it directly as the top-level stats.
+    The random slice is the unbiased baseline; ranked scanner rows and
+    manually-saved picks are reported separately. Legacy composite-
+    direction rows are also split from new price-model rows.
     """
     loop = asyncio.get_running_loop()
     stats = await loop.run_in_executor(None, tracker.accuracy_stats, market, source)
@@ -112,9 +110,11 @@ async def saved_prediction_accuracy(
 
 @router.post('/evaluate-now')
 async def evaluate_now():
-    """Manual trigger for the auto-evaluation pass.  Useful when the
-    daily-history cache was empty when the scheduled tick fired.
-    Returns the same stats the scheduled pass would have logged.
+    """Run one evaluation pass now instead of waiting for the next tick.
+
+    The background evaluator runs the same pass every 15 minutes. Returns
+    its counts; busy=True means a pass was already running and this one
+    did nothing.
     """
     loop = asyncio.get_running_loop()
     stats = await loop.run_in_executor(None, tracker.evaluate_expired_predictions)

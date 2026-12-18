@@ -18,18 +18,40 @@ _status = {
     'warmed_symbols': 0,
     'last_batch': 0,
     'market': 'stocks',
-    # Phase: auto prediction logging.  Populated each cycle by
-    # auto_log_scan_predictions() -- see that function's docstring for
-    # why this exists: without it, `save_prediction` was reachable ONLY
-    # from the manual "Save prediction" button, so accuracy_stats()
-    # could only ever measure a human-curated, selection-biased sample.
-    # This loop already walks the FULL universe on a timer with no user
-    # involvement, which makes it the correct place to log a systematic,
-    # unbiased sample instead.
+    # Counts from the last auto_log_scan_predictions() call, or
+    # {'error': ...} when it raised. The random slice is the unbiased
+    # baseline; ranked rows and manual saves are separate samples.
     'last_auto_log': None,
 }
 _thread = None
 _stop = threading.Event()
+
+
+_last_auto_log_error: list[str | None] = [None]
+
+
+def _auto_log(rows, batch, market, random_slice_symbols=None):
+    """Log scanner predictions for the batch; a failure is recorded, never raised.
+
+    auto_log_scan_predictions saves at most
+    settings.auto_log_predictions_max_new_per_cycle rows per tick, and only
+    for fully scored symbols. Random-slice symbols are promoted to full
+    depth by the scoring pipeline before logging.
+    A new error is logged as a warning, a repeat at debug level.
+    """
+    try:
+        from app.services.prediction_tracker_service import auto_log_scan_predictions
+        _status['last_auto_log'] = auto_log_scan_predictions(
+            rows, market=market, random_slice_symbols=random_slice_symbols,
+        )
+        _last_auto_log_error[0] = None
+    except Exception as exc:  # noqa: BLE001 - the warmer must keep warming
+        text = f'{type(exc).__name__}: {exc}'
+        _status['last_auto_log'] = {'error': text, 'batch': batch, 'market': market}
+        level = logging.DEBUG if text == _last_auto_log_error[0] else logging.WARNING
+        log.log(level, 'auto_log_scan_predictions failed for batch %d (%s): %s', batch, market, text,
+                exc_info=level == logging.WARNING)
+        _last_auto_log_error[0] = text
 
 
 def _loop():
@@ -44,21 +66,15 @@ def _loop():
             last_market = market
         rows = get_batch_slice(batch, settings.batch_size, market)
         try:
-            score_symbol_rows(rows)
+            random_slice_symbols = []
+            if settings.auto_log_predictions_enabled:
+                from app.services.prediction_tracker_service import select_random_slice_symbols
+                random_slice_symbols = select_random_slice_symbols(rows)
+            score_symbol_rows(rows, force_full_symbols=random_slice_symbols)
             _status['warmed_symbols'] += len(rows)
             _status['last_cycle_utc'] = utcnow_iso()
             _status['last_batch'] = batch
-            try:
-                symbols = [r.get('symbol') for r in rows if r.get('symbol')]
-                # max_new bounds the added cost per tick regardless of
-                # batch size -- predict_price recomputes a full factor
-                # blend, so this stays cheap even on large batches.
-                from app.services.prediction_tracker_service import auto_log_scan_predictions
-                _status['last_auto_log'] = auto_log_scan_predictions(
-                    symbols, market=market, forward_days=10, max_new=10,
-                )
-            except Exception:
-                log.debug('auto_log_scan_predictions failed for batch %d (%s)', batch, market, exc_info=True)
+            _auto_log(rows, batch, market, random_slice_symbols)
         except Exception:
             _status['last_cycle_utc'] = utcnow_iso()
             _status['last_batch'] = batch
