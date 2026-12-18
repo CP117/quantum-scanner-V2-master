@@ -102,11 +102,27 @@ def test_a_close_long_after_the_expiry_does_not_count():
     assert tracker.close_from_history(eight_days, ROW, LATER) == CloseLookup(reason='no_close_near_expiry')
 
 
+def test_eval_gap_tunable_controls_both_give_up_limits(monkeypatch):
+    monkeypatch.setenv('MRD_EVAL_MAX_GAP_DAYS', '2')
+    expires = datetime.fromisoformat(ROW['expires_at'])
+    assert tracker.close_from_history(
+        _history(), ROW, expires + timedelta(days=1),
+    ) == CloseLookup(reason='no_close_yet', retry=True)
+    assert tracker.close_from_history(
+        _history(), ROW, expires + timedelta(days=2),
+    ) == CloseLookup(reason='no_close_after_expiry')
+    assert tracker.close_from_history(
+        _history((date(2026, 7, 22), 99.0)), ROW, LATER,
+    ) == CloseLookup(reason='no_close_near_expiry')
+    monkeypatch.setenv('MRD_EVAL_MAX_GAP_DAYS', '-1')
+    assert tracker.eval_max_gap_days() == 7
+
+
 def test_a_session_still_in_progress_means_retry():
     history = _history((date(2026, 7, 20), 102.0))
-    before = datetime(2026, 7, 20, 16, 59, tzinfo=NY)
+    before = datetime(2026, 7, 20, 18, 59, tzinfo=NY)
     assert tracker.close_from_history(history, ROW, before) == CloseLookup(reason='session_not_closed', retry=True)
-    after = datetime(2026, 7, 20, 17, 0, tzinfo=NY)
+    after = datetime(2026, 7, 20, 19, 0, tzinfo=NY)
     assert tracker.close_from_history(history, ROW, after).close == 102.0
 
 
@@ -138,13 +154,40 @@ def test_crypto_days_are_utc():
 
 def test_session_is_final():
     summer, winter = date(2026, 7, 20), date(2026, 11, 19)
-    assert not tracker.session_is_final(summer, 'stocks', datetime(2026, 7, 20, 20, 59, tzinfo=timezone.utc))
-    assert tracker.session_is_final(summer, 'stocks', datetime(2026, 7, 20, 21, 0, tzinfo=timezone.utc))
-    assert not tracker.session_is_final(winter, None, datetime(2026, 11, 19, 21, 59, tzinfo=timezone.utc))
-    assert tracker.session_is_final(winter, None, datetime(2026, 11, 19, 22, 0, tzinfo=timezone.utc))
+    assert not tracker.session_is_final(summer, 'stocks', datetime(2026, 7, 20, 22, 59, tzinfo=timezone.utc))
+    assert tracker.session_is_final(summer, 'stocks', datetime(2026, 7, 20, 23, 0, tzinfo=timezone.utc))
+    assert not tracker.session_is_final(winter, None, datetime(2026, 11, 19, 23, 59, tzinfo=timezone.utc))
+    assert tracker.session_is_final(winter, None, datetime(2026, 11, 20, 0, 0, tzinfo=timezone.utc))
     assert tracker.session_is_final(summer, 'stocks', datetime(2026, 7, 21, 1, 0, tzinfo=timezone.utc))
     assert not tracker.session_is_final(summer, 'crypto', datetime(2026, 7, 21, 0, 59, tzinfo=timezone.utc))
     assert tracker.session_is_final(summer, 'crypto', datetime(2026, 7, 21, 1, 0, tzinfo=timezone.utc))
+
+
+def test_close_finality_uses_ny_local_hour_across_dst(monkeypatch):
+    monkeypatch.delenv('MRD_CLOSE_FINAL_HOUR_NY', raising=False)
+    march = date(2026, 3, 9)
+    november = date(2026, 11, 2)
+    assert not tracker.session_is_final(march, 'stocks', datetime(2026, 3, 9, 22, 59, tzinfo=timezone.utc))
+    assert tracker.session_is_final(march, 'stocks', datetime(2026, 3, 9, 23, 0, tzinfo=timezone.utc))
+    assert not tracker.session_is_final(november, 'stocks', datetime(2026, 11, 2, 23, 59, tzinfo=timezone.utc))
+    assert tracker.session_is_final(november, 'stocks', datetime(2026, 11, 3, 0, 0, tzinfo=timezone.utc))
+    monkeypatch.setenv('MRD_CLOSE_FINAL_HOUR_NY', '18')
+    assert tracker.session_is_final(march, 'stocks', datetime(2026, 3, 9, 22, 0, tzinfo=timezone.utc))
+    monkeypatch.setenv('MRD_CLOSE_FINAL_HOUR_NY', '24')
+    assert not tracker.session_is_final(march, 'stocks', datetime(2026, 3, 9, 22, 59, tzinfo=timezone.utc))
+
+
+def test_session_not_final_uses_the_retry_later_backoff(db):
+    pred = _save('AAPL')
+    history = _history((date(2026, 7, 20), 102.0))
+    before_cutoff = datetime(2026, 7, 20, 22, 59, tzinfo=timezone.utc)
+    lookup = lambda row: tracker.close_from_history(history, row, before_cutoff)
+
+    first = tracker.evaluate_expired_predictions(now=before_cutoff, price_fn=lookup)
+    assert first['retry_later'] == 1
+    assert first['retry_reasons'] == {'session_not_closed': 1}
+    assert _row(db, pred['id'])['status'] == 'open'
+    assert tracker.evaluate_expired_predictions(now=before_cutoff, price_fn=lookup)['checked'] == 0
 
 
 def test_yahoo_history_symbol():

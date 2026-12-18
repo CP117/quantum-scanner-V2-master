@@ -49,9 +49,6 @@ _CACHE_DIRS = [
 _CACHE_FILES = [
     'wedge_watchdog.json',
     'share_events.json',
-    'saved_predictions.db',
-    'saved_predictions.db-wal',
-    'saved_predictions.db-shm',
     'regulatory.db',
     'variant.json',
     'public_url.txt',
@@ -71,6 +68,7 @@ _PRESERVED = [
     'active_universes.json',
     'active_universes.baseline.json',
     'user_added_symbols.json',
+    'saved_predictions.db',
 ]
 
 

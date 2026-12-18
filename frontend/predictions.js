@@ -28,6 +28,7 @@
     { key: 'symbol',         label: 'Symbol',     sortable: true,  align: 'left'  },
     { key: 'market',         label: 'Mkt',        sortable: true,  align: 'left'  },
     { key: 'source',         label: 'Source',     sortable: true,  align: 'left'  },
+    { key: 'sample_origin',  label: 'Sample',     sortable: true,  align: 'left'  },
     { key: 'direction',      label: 'Dir',        sortable: true,  align: 'left'  },
     { key: 'anchor_price',   label: 'Anchor',     sortable: true,  align: 'right' },
     { key: 'target_price',   label: 'Target',     sortable: true,  align: 'right' },
@@ -110,24 +111,30 @@
     const el = $('sourceCompare');
     if (!el) return;
     const bySource = (state.accuracyUnfiltered && state.accuracyUnfiltered.by_source) || {};
-    const auto = bySource.auto_scan || {};
+    const byOrigin = (state.accuracyUnfiltered && state.accuracyUnfiltered.by_sample_origin) || {};
+    const randomSlice = byOrigin.random_slice || {};
+    const ranked = byOrigin.ranked || {};
     const user = bySource.user || {};
     const fmtPct = (v) => (v != null ? `${v}%` : '\u2014 (not enough evaluated yet)');
     el.innerHTML = `
-      <div class="source-card unbiased" data-testid="source-card-auto">
-        <h4>\u2713 Scanner accuracy (auto-logged)</h4>
-        <div class="big">${fmtPct(auto.directional_accuracy_pct)}</div>
-        <div class="note">${auto.evaluated ?? 0} evaluated of ${auto.total_saved ?? 0} logged \u00b7
-          the scanner logs each fully scored symbol automatically, one open window
-          at a time -- no hand-picking, though only symbols that ranked in the
-          top part of a scoring batch at least once get a full score.</div>
+      <div class="source-card unbiased" data-testid="source-card-random">
+        <h4>\u2713 Unbiased baseline (random slice)</h4>
+        <div class="big">${fmtPct(randomSlice.directional_accuracy_pct)}</div>
+        <div class="note">${randomSlice.evaluated ?? 0} evaluated of ${randomSlice.total_saved ?? 0} saved \u00b7
+          randomly selected from warmer batches, with no rank-based selection.</div>
+      </div>
+      <div class="source-card biased" data-testid="source-card-ranked">
+        <h4>Ranked scanner sample</h4>
+        <div class="big">${fmtPct(ranked.directional_accuracy_pct)}</div>
+        <div class="note">${ranked.evaluated ?? 0} evaluated of ${ranked.total_saved ?? 0} saved \u00b7
+          full-depth rows selected by scanner ranking and other promotion rules.</div>
       </div>
       <div class="source-card biased" data-testid="source-card-user">
         <h4>My saved picks (manual, selection-biased)</h4>
         <div class="big">${fmtPct(user.directional_accuracy_pct)}</div>
         <div class="note">${user.evaluated ?? 0} evaluated of ${user.total_saved ?? 0} saved \u00b7
           reflects only what a human chose to save, which tends to skew toward
-          picks that already looked promising -- not a fair accuracy measure.</div>
+          picks that already looked promising.</div>
       </div>
     `;
   }
@@ -147,6 +154,14 @@
       { label: 'Magnitude accuracy',
         value: a.magnitude_accuracy_pct != null ? `${a.magnitude_accuracy_pct}%` : '\u2014',
         sub: `within \u00b1${a.magnitude_tolerance_pct ?? 2}% of target`, cls: 'blue'  },
+      { label: 'Flat-call magnitude',
+        value: a.magnitude_flat && a.magnitude_flat.accuracy_pct != null
+          ? `${a.magnitude_flat.accuracy_pct}%` : '\u2014',
+        sub: `${a.magnitude_flat ? a.magnitude_flat.count : 0} evaluated`, cls: 'blue' },
+      { label: 'Moving-call magnitude',
+        value: a.magnitude_moving && a.magnitude_moving.accuracy_pct != null
+          ? `${a.magnitude_moving.accuracy_pct}%` : '\u2014',
+        sub: `${a.magnitude_moving ? a.magnitude_moving.count : 0} evaluated`, cls: 'blue' },
       { label: 'Mean abs error',
         value: a.mean_abs_error_pct != null ? `${a.mean_abs_error_pct}%` : '\u2014',
         sub: '|actual - target| / target', cls: 'amber' },
@@ -212,6 +227,7 @@
         <td class="sym" data-testid="row-symbol-${r.id}">${r.symbol}</td>
         <td>${r.market}</td>
         <td>${sourceCell}</td>
+        <td>${r.sample_origin || '\u2014'}</td>
         <td class="${dirClass(r.direction)}">${r.direction || '\u2014'}</td>
         <td class="num">$${fmtNum(r.anchor_price, 4)}</td>
         <td class="num">$${fmtNum(r.target_price, 4)}</td>

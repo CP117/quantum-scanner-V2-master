@@ -8,7 +8,7 @@ from concurrent.futures import (
     ThreadPoolExecutor as _ScoringTpe,
     TimeoutError as _ScoringFTimeout,
 )
-from typing import Dict, List
+from typing import Dict, Iterable, List
 import yfinance as yf
 from app.config import settings
 from app.services.provider_session import mark_provider_failure, clear_provider_failure, provider_budget_allowance, warm_provider_session
@@ -2765,6 +2765,7 @@ def score_symbol_rows(
     force_full_pass2: bool = False,
     tier1_options_refresh: bool = False,
     max_quote_age_seconds: int | None = None,
+    force_full_symbols: Iterable[str] = (),
 ) -> List[dict]:
     """Run the full scanner scoring pipeline on a list of seed rows.
 
@@ -2778,6 +2779,9 @@ def score_symbol_rows(
         options positioning, IOB, reaction clustering, volume sentiment,
         etc.) blank out the moment the priority lane upserts a cheap
         Pass-1-only row on top of a previously fully-scored row.
+
+    `force_full_symbols` additionally promotes the named batch members
+    to Pass 2, regardless of their Pass-1 rank.
     """
     if not rows:
         return []
@@ -3184,6 +3188,10 @@ def score_symbol_rows(
         # add more, but they can't remove anything we've already pinned.
         if force_full_pass2:
             candidates.update(pass2_inputs.keys())
+        forced_symbols = {str(symbol).strip().upper() for symbol in force_full_symbols if symbol}
+        candidates.update(
+            sym for sym in pass2_inputs if sym.upper() in forced_symbols
+        )
         # 1) Top-K by score.
         ranked = sorted(
             ((r.get('symbol') or '', float(r.get('final_score') or 0)) for r in output if r.get('symbol')),

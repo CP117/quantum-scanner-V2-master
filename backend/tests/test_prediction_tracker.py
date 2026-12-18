@@ -250,17 +250,29 @@ def test_migration_upgrades_old_databases_and_runs_twice(db, schema):
             conn.execute("UPDATE saved_predictions SET directional_hit = 1 WHERE id = 'c'")
 
     tracker.init_db()
+    with sqlite3.connect(db) as conn:
+        migrated_once = conn.execute(
+            'SELECT id, status, direction, direction_source, sample_origin FROM saved_predictions ORDER BY id'
+        ).fetchall()
     tracker.init_db()
+    with sqlite3.connect(db) as conn:
+        migrated_twice = conn.execute(
+            'SELECT id, status, direction, direction_source, sample_origin FROM saved_predictions ORDER BY id'
+        ).fetchall()
+    assert migrated_twice == migrated_once
 
     needed = {name for name, _ in tracker._ADDED_COLUMNS}
     assert needed <= _columns(db)
     with sqlite3.connect(db) as conn:
-        got = dict((r[0], (r[1], r[2])) for r in conn.execute(
-            'SELECT id, status, directional_hit FROM saved_predictions'))
+        got = dict((r[0], (r[1], r[2], r[3], r[4])) for r in conn.execute(
+            'SELECT id, status, directional_hit, direction, direction_source FROM saved_predictions'))
         indexes = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'index'")}
     assert got == {
-        'a': ('evaluated', 1), 'b': ('evaluated', 0), 'c': ('evaluated', None),
-        'd': ('open', None), 'e': ('open', None),
+        'a': ('evaluated', 1, 'bull', 'composite_legacy'),
+        'b': ('evaluated', 0, 'bear', 'composite_legacy'),
+        'c': ('evaluated', None, 'neutral', 'composite_legacy'),
+        'd': ('open', None, 'bull', 'composite_legacy'),
+        'e': ('open', None, 'bear', 'composite_legacy'),
     }
     assert 'idx_status_expires' in indexes
     assert len(tracker.list_predictions()) == 5
@@ -288,6 +300,14 @@ def test_a_fresh_database_has_every_column(db):
     assert {name for name, _ in tracker._ADDED_COLUMNS} | set(tracker.LIST_COLUMNS) <= _columns(db)
 
 
+def test_new_saves_use_price_model_direction_source(db):
+    saved = _save(direction='Bearish', full_payload={'direction': 'Bearish', 'composite_direction': 'Bullish'})
+    assert saved['direction'] == 'bear'
+    assert saved['direction_source'] == 'price_model'
+    row = tracker.list_predictions()[0]
+    assert (row['direction'], row['direction_source']) == ('bear', 'price_model')
+
+
 # ---------------------------------------------------------------------------
 # Accuracy
 # ---------------------------------------------------------------------------
@@ -301,7 +321,7 @@ def test_accuracy_stats_math_and_shape(db, clock):
     a = _save(symbol='A')
     b = _save(symbol='B')
     c = _save(symbol='C', direction='bear', target_price=95.0)
-    d = _save(symbol='D', direction='neutral', target_price=100.0)
+    d = _save(symbol='D', direction='neutral', target_price=100.00000000001)
     e = _save(symbol='E', source='user')
     f = _save(symbol='F', direction='bear', target_price=95.0)
     _save(symbol='G')
@@ -318,6 +338,8 @@ def test_accuracy_stats_math_and_shape(db, clock):
     assert (s['total_saved'], s['open'], s['evaluated'], s['unresolved']) == (7, 1, 5, 1)
     assert s['directional_accuracy_pct'] == 75.0      # A, C, E of A, B, C, E
     assert s['magnitude_accuracy_pct'] == 60.0        # A, D, E of five
+    assert s['magnitude_flat'] == {'count': 1, 'hits': 1, 'accuracy_pct': 100.0}
+    assert s['magnitude_moving'] == {'count': 4, 'hits': 2, 'accuracy_pct': 50.0}
     assert s['mean_abs_error_pct'] == 1.94            # (1 + 5 + 3 + 0.5 + 0.2) / 5
     assert s['median_abs_error_pct'] == 1.0
     assert s['magnitude_tolerance_pct'] == 2.0
@@ -356,6 +378,8 @@ def test_accuracy_stats_on_an_empty_database(db):
     assert (s['total_saved'], s['open'], s['evaluated'], s['unresolved']) == (0, 0, 0, 0)
     for key in ('directional_accuracy_pct', 'magnitude_accuracy_pct', 'mean_abs_error_pct', 'median_abs_error_pct'):
         assert s[key] is None, key
+    assert s['magnitude_flat'] == {'count': 0, 'hits': 0, 'accuracy_pct': None}
+    assert s['magnitude_moving'] == {'count': 0, 'hits': 0, 'accuracy_pct': None}
     assert all(v['total'] == 0 and v['directional_accuracy_pct'] is None for v in s['by_direction'].values())
     assert all(v['evaluated'] == 0 and v['directional_accuracy_pct'] is None for v in s['by_source'].values())
     assert (s['accuracy_pct'], s['bull_accuracy_pct'], s['bear_accuracy_pct']) == (0.0, 0.0, 0.0)
@@ -365,6 +389,24 @@ def test_accuracy_stats_on_an_empty_database(db):
 def test_tolerance_reaches_the_stats(db, monkeypatch):
     monkeypatch.setenv('MRD_PREDICTION_MAGNITUDE_TOLERANCE_PCT', '3.5')
     assert tracker.accuracy_stats()['magnitude_tolerance_pct'] == 3.5
+
+
+def test_accuracy_stats_separate_legacy_and_price_model_rows(db, clock):
+    current = _save(symbol='CURRENT', sample_origin='ranked')
+    legacy = _save(symbol='LEGACY')
+    _set(db, legacy['id'], direction_source='composite_legacy')
+    _evaluated(db, current, 1, 1, 1.0)
+    _evaluated(db, legacy, 0, 0, 5.0)
+
+    stats = tracker.accuracy_stats()
+
+    assert stats['total_saved'] == 2
+    assert stats['directional_accuracy_pct'] == 100.0
+    assert stats['by_direction_source']['price_model']['directional_accuracy_pct'] == 100.0
+    assert stats['by_direction_source']['composite_legacy']['directional_accuracy_pct'] == 0.0
+    assert stats['by_sample_origin']['ranked']['total_saved'] == 1
+    import json
+    json.dumps(stats, allow_nan=False)
 
 
 # ---------------------------------------------------------------------------
@@ -384,7 +426,7 @@ def test_routes_save_list_accuracy_delete(client):
                'direction': 'Bullish', 'confidence': 41.2, 'forward_days': 10}
     body = {  # what app.js savePrediction() posts
         'symbol': payload['symbol'], 'market': 'stocks', 'anchor_price': payload['current_price'],
-        'target_price': payload['target_price'], 'direction': 'bull',
+        'target_price': payload['target_price'], 'direction': payload['direction'],
         'confidence_pct': payload['confidence'], 'forward_days': payload['forward_days'],
         'notes': 'from the detail panel', 'full_payload': payload,
     }
@@ -392,6 +434,7 @@ def test_routes_save_list_accuracy_delete(client):
     assert res.status_code == 200, res.text
     saved = res.json()
     assert (saved['symbol'], saved['source'], saved['status']) == ('AAPL', 'user', 'open')
+    assert (saved['direction'], saved['direction_source']) == ('bull', 'price_model')
 
     listing = client.get('/api/predictions/list').json()
     assert set(listing) == {'rows', 'total', 'filters'}
@@ -435,3 +478,15 @@ def test_page_labels_match_the_rules():
     assert 'inside 95% band' not in PREDICTIONS_JS
     assert "'|actual - target| / target'" in PREDICTIONS_JS
     assert 'a.magnitude_tolerance_pct' in PREDICTIONS_JS
+    assert 'Unbiased baseline (random slice)' in PREDICTIONS_JS
+    assert 'Ranked scanner sample' in PREDICTIONS_JS
+    tracker_html = (REPO_ROOT / 'frontend' / 'predictions.html').read_text(encoding='utf-8')
+    assert 'Flat calls only mean the price stayed quiet.' in tracker_html
+
+
+def test_save_confirmation_uses_calendar_days():
+    app_js = (REPO_ROOT / 'frontend' / 'app.js').read_text(encoding='utf-8')
+    dashboard = (REPO_ROOT / 'frontend' / 'market-refinement-dashboard.html').read_text(encoding='utf-8')
+    assert 'expires in ${body.forward_days} days' in app_js
+    assert 'expires in 10 trading days' not in app_js
+    assert 'Saved 10-day forward predictions' not in dashboard

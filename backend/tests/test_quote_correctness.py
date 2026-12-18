@@ -731,6 +731,44 @@ def test_scored_rows_carry_quote_as_of_utc(monkeypatch, no_daily_history):
     assert by_symbol['MSFT']['quote_as_of_utc'] == '2026-11-18T21:00:00+00:00'
 
 
+def test_random_slice_symbols_are_promoted_to_full_score(monkeypatch, no_daily_history):
+    rows = [
+        {'symbol': 'AAA', 'name': 'Top', 'asset_class': 'stock', 'market': 'stocks'},
+        {'symbol': 'BBB', 'name': 'Random', 'asset_class': 'stock', 'market': 'stocks'},
+    ]
+    depths: dict[str, list[str]] = {'AAA': [], 'BBB': []}
+    monkeypatch.setenv('MRD_FULL_SCORE_TOP_PCT', '30')
+    monkeypatch.setenv('MRD_TWO_PASS_SCORING', '1')
+    monkeypatch.setattr(scoring_service, 'filter_supported_provider_rows', lambda items: items)
+    monkeypatch.setattr(scoring_service, 'download_quotes', lambda symbols, market='stocks': {
+        symbol: {
+            'last_price': 100.0, 'previous_close': 99.0, 'source': 'test',
+            'captured_at_utc': '2026-11-19T15:00:00+00:00',
+        } for symbol in symbols
+    })
+    monkeypatch.setattr(scoring_service, 'save_quote', lambda *args, **kwargs: None)
+    monkeypatch.setattr(scoring_service, 'fetch_intraday_shape', lambda *args, **kwargs: {})
+    monkeypatch.setattr(scoring_service, 'get_cached_quote', lambda *args, **kwargs: None)
+    monkeypatch.setattr(scoring_service, 'score_from_prices', lambda row, *args, score_depth='full', **kwargs: (
+        depths[row['symbol']].append(score_depth) or {
+            'symbol': row['symbol'], 'final_score': 100.0 if row['symbol'] == 'AAA' else 1.0,
+            'factor_breakdown': {'market': {}},
+        }
+    ))
+    monkeypatch.setattr('app.services.active_scan_pool.active_scan_symbols', lambda: set())
+    monkeypatch.setattr(
+        'app.regulatory.services.signal_service.get_signal_index_snapshot', lambda: {},
+    )
+    monkeypatch.setattr(
+        'app.services.future_mode_service.attach_forward_metrics_fast',
+        lambda *args, **kwargs: None,
+    )
+
+    scoring_service.score_symbol_rows(rows, force_full_symbols=['BBB'])
+
+    assert depths == {'AAA': ['cheap', 'full'], 'BBB': ['cheap', 'full']}
+
+
 def test_normalize_carries_quote_as_of_utc():
     from app.utils import normalize
 

@@ -9,6 +9,7 @@ from __future__ import annotations
 import inspect
 import json
 import logging
+import random
 import sqlite3
 from datetime import datetime, timedelta, timezone
 
@@ -110,32 +111,36 @@ def test_logs_a_prediction_for_each_complete_symbol(db, snapshot, predictor):
 
     result = tracker.auto_log_scan_predictions(['aapl', {'symbol': 'MSFT'}], market='stocks')
 
-    assert result == {'enabled': True, 'logged': 2, 'already_open': 0, 'incomplete': 0,
-                      'unavailable': 0, 'failed': 0}
+    assert result == {'enabled': True, 'logged': 2, 'random_slice': 0, 'excluded_type': 0,
+                      'already_open': 0, 'incomplete': 0, 'unavailable': 0, 'failed': 0}
     assert predictor.calls == [('AAPL', 10, 'stocks'), ('MSFT', 10, 'stocks')]
     aapl_row, msft_row = _rows(db)
     assert (aapl_row['symbol'], aapl_row['anchor_price'], aapl_row['target_price'],
             aapl_row['direction'], aapl_row['confidence_pct']) == ('AAPL', 100.0, 104.0, 'bull', 42.5)
     assert (msft_row['symbol'], msft_row['anchor_price'], msft_row['target_price'],
-            msft_row['direction'], msft_row['confidence_pct']) == ('MSFT', 410.5, 401.25, 'bear', 37.0)
+            msft_row['direction'], msft_row['confidence_pct']) == ('MSFT', 410.5, 401.25, 'bull', 37.0)
     for row in (aapl_row, msft_row):
         assert (row['market'], row['source'], row['status'], row['forward_days']) == ('stocks', 'auto_scan', 'open', 10)
         assert row['created_at'] == T0.isoformat()
         assert row['expires_at'] == (T0 + timedelta(days=10)).isoformat()
-    assert json.loads(msft_row['full_payload']) == msft
+    assert json.loads(msft_row['full_payload']) == {**msft, 'sample_origin': 'ranked'}
 
 
-@pytest.mark.parametrize('composite, direction', [
-    ('Bullish', 'bull'), ('Bearish', 'bear'), ('Neutral', 'neutral'), (None, 'neutral'), ('', 'neutral'),
+@pytest.mark.parametrize('price_direction, composite, direction', [
+    ('Bullish', 'Bearish', 'bull'), ('Bearish', 'Bullish', 'bear'),
+    ('Neutral', 'Bullish', 'neutral'),
 ])
-def test_direction_comes_from_the_composite_direction(db, snapshot, predictor, composite, direction):
-    """July's rows stored the composite direction, so new rows stay comparable with them."""
+def test_direction_comes_from_the_price_model_and_keeps_composite_in_payload(
+        db, snapshot, predictor, price_direction, composite, direction):
     snapshot.rows[('AA', 'stocks')] = _complete_row('AA')
-    # The price model calls the move Neutral (the target equals the anchor), the blend leans one way.
-    predictor.results['AA'] = _prediction('AA', current=50.0, target=50.0, composite=composite)
+    predictor.results['AA'] = _prediction(
+        'AA', current=50.0, target=50.0, direction=price_direction, composite=composite,
+    )
 
     assert tracker.auto_log_scan_predictions(['AA'])['logged'] == 1
-    assert _rows(db)[0]['direction'] == direction
+    row = _rows(db)[0]
+    assert (row['direction'], row['direction_source']) == (direction, 'price_model')
+    assert json.loads(row['full_payload'])['composite_direction'] == composite
 
 
 def test_crypto_predictions_are_logged_for_the_crypto_market(db, snapshot, predictor):
@@ -269,8 +274,8 @@ def test_duplicates_and_blank_symbols_are_ignored(db, snapshot, predictor):
 
     result = tracker.auto_log_scan_predictions(['AAPL', 'aapl', '', None, {'symbol': ' aapl '}, {}])
 
-    assert result == {'enabled': True, 'logged': 1, 'already_open': 0, 'incomplete': 0,
-                      'unavailable': 0, 'failed': 0}
+    assert result == {'enabled': True, 'logged': 1, 'random_slice': 0, 'excluded_type': 0,
+                      'already_open': 0, 'incomplete': 0, 'unavailable': 0, 'failed': 0}
     assert snapshot.calls == [('AAPL', 'stocks')]
     assert predictor.calls == [('AAPL', 10, 'stocks')]
 
@@ -289,6 +294,71 @@ def test_at_most_max_new_predictions_are_logged_per_call(db, snapshot, predictor
     assert tracker.auto_log_scan_predictions(symbols, max_new=1)['logged'] == 1
     assert [r['symbol'] for r in _rows(db)] == ['S0', 'S1', 'S2']
     assert tracker.auto_log_scan_predictions(symbols, max_new=0)['logged'] == 0
+
+
+def test_random_slice_size_is_seedable_and_rows_are_tagged(db, snapshot, predictor, monkeypatch):
+    symbols = [f'SYM{i}' for i in range(20)]
+    for sym in symbols:
+        snapshot.rows[(sym, 'stocks')] = _complete_row(sym)
+    monkeypatch.setenv('MRD_AUTOLOG_RANDOM_SLICE_PCT', '10')
+
+    slice_a = tracker.select_random_slice_symbols(symbols, rng=random.Random(23))
+    slice_b = tracker.select_random_slice_symbols(symbols, rng=random.Random(23))
+    assert len(slice_a) == 2
+    assert slice_a == slice_b
+
+    result = tracker.auto_log_scan_predictions(
+        symbols, max_new=20, random_slice_symbols=slice_a,
+    )
+    saved = _rows(db)
+    assert (result['logged'], result['random_slice']) == (20, 2)
+    assert sum(row['sample_origin'] == 'random_slice' for row in saved) == 2
+    assert sum(row['sample_origin'] == 'ranked' for row in saved) == 18
+    for row in saved:
+        assert json.loads(row['full_payload'])['sample_origin'] == row['sample_origin']
+    assert tracker.accuracy_stats()['by_sample_origin']['random_slice']['total_saved'] == 2
+
+
+def test_random_slice_respects_the_new_row_cap(db, snapshot, predictor, monkeypatch):
+    symbols = [f'CAP{i}' for i in range(20)]
+    for sym in symbols:
+        snapshot.rows[(sym, 'stocks')] = _complete_row(sym)
+    monkeypatch.setenv('MRD_AUTOLOG_RANDOM_SLICE_PCT', '10')
+    chosen = tracker.select_random_slice_symbols(symbols, rng=random.Random(9))
+
+    result = tracker.auto_log_scan_predictions(
+        symbols, max_new=1, random_slice_symbols=chosen,
+    )
+
+    assert (result['logged'], result['random_slice']) == (1, 1)
+    assert len(_rows(db)) == 1
+    assert _rows(db)[0]['sample_origin'] == 'random_slice'
+
+
+def test_warrants_rights_and_units_are_excluded(db, snapshot, predictor):
+    snapshot.rows[('GOOD', 'stocks')] = _complete_row('GOOD')
+
+    result = tracker.auto_log_scan_predictions([
+        {'symbol': 'BADW'}, {'symbol': 'BAD-R', 'name': 'Example Rights'},
+        {'symbol': 'UNIT', 'name': 'Example Unit'}, 'GOOD',
+    ])
+
+    assert (result['logged'], result['excluded_type']) == (1, 3)
+    assert [row['symbol'] for row in _rows(db)] == ['GOOD']
+    assert predictor.calls == [('GOOD', 10, 'stocks')]
+
+
+def test_random_slice_never_logs_an_incomplete_row(db, snapshot, predictor):
+    snapshot.rows[('CHEAP', 'stocks')] = _complete_row('CHEAP', state='preview')
+    snapshot.rows[('FULL', 'stocks')] = _complete_row('FULL')
+
+    result = tracker.auto_log_scan_predictions(
+        ['CHEAP', 'FULL'], random_slice_symbols=['CHEAP', 'FULL'],
+    )
+
+    assert (result['logged'], result['random_slice'], result['incomplete']) == (1, 1, 1)
+    assert [row['symbol'] for row in _rows(db)] == ['FULL']
+    assert _rows(db)[0]['sample_origin'] == 'random_slice'
 
 
 def test_forward_days_come_from_the_settings(db, snapshot, predictor, monkeypatch):
@@ -342,8 +412,69 @@ def test_a_complete_row_is_predicted_from_the_snapshot_without_a_fetch(db, snaps
     assert fetches == []
     row = _rows(db)[0]
     assert row['anchor_price'] == 231.5
-    assert row['direction'] == 'bull'
-    assert json.loads(row['full_payload'])['current_price'] == 231.5
+    prediction = json.loads(row['full_payload'])
+    assert row['direction'] == tracker._direction_from_prediction(prediction)
+    assert row['direction_source'] == 'price_model'
+    assert prediction['current_price'] == 231.5
+
+
+def test_price_prediction_distinguishes_missing_neutral_and_conflicting_factors(monkeypatch):
+    family_keys = price_prediction_service._FAMILY_KEYS
+    family_scores = {key: None for key in family_keys}
+    row = _complete_row(
+        'AAPL',
+        last_price=100.0,
+        final_score=75.0,
+        final_direction='Bullish',
+        factor_breakdown={
+            'market': {'last_price': 100.0},
+            'secondary_composite': {'family_scores': family_scores},
+        },
+    )
+    monkeypatch.setattr(price_prediction_service, 'get_symbol_detail', lambda *args, **kwargs: row)
+    monkeypatch.setattr(price_prediction_service, 'get_daily_history', lambda *args, **kwargs: None)
+    monkeypatch.setattr(price_prediction_service, '_reaction_modifier', lambda value: (1.0, 'neutral'))
+    monkeypatch.setattr(price_prediction_service, '_volume_modifier', lambda value: (1.0, 'neutral'))
+    monkeypatch.setattr(price_prediction_service, '_regulatory_modifier',
+                        lambda *args: (1.0, 0.0, 'neutral', {}))
+    monkeypatch.setattr(price_prediction_service, '_options_gamma_boost',
+                        lambda *args: (1.0, 1.0, 'neutral'))
+    monkeypatch.setattr(price_prediction_service, '_predictive_consensus_confidence_bonus',
+                        lambda value: (0.0, 'neutral'))
+    monkeypatch.setattr(price_prediction_service, '_iob_target_dampener',
+                        lambda *args: (1.0, 'neutral'))
+
+    missing = price_prediction_service.predict_price('AAPL')
+    assert missing['family_coverage_pct'] == 0.0
+    assert missing['disagreement_pct'] == 0.0
+
+    family_scores.update({key: 50.0 for key in family_keys})
+    neutral = price_prediction_service.predict_price('AAPL')
+    assert neutral['family_coverage_pct'] == 100.0
+    assert neutral['disagreement_pct'] == 0.0
+    assert neutral['expected_pct_move'] == 0.0
+
+    family_scores.update({key: None for key in family_keys})
+    family_scores['institutional_confluence'] = 100.0
+    aligned = price_prediction_service.predict_price('AAPL')
+    assert aligned['agreement_pct'] == 22.0
+    assert aligned['family_coverage_pct'] == 22.0
+    assert aligned['disagreement_pct'] == 0.0
+    assert aligned['expected_pct_move'] > 0.0
+
+    family_scores['options_positioning'] = 0.0
+    mixed = price_prediction_service.predict_price('AAPL')
+    assert 0.0 < mixed['expected_pct_move'] < aligned['expected_pct_move']
+    assert mixed['disagreement_pct'] > 0.0
+
+    family_scores['options_positioning'] = None
+    family_scores['institutional_confluence'] = 0.0
+    conflicting = price_prediction_service.predict_price('AAPL')
+    assert conflicting['agreement_pct'] == 0.0
+    assert conflicting['family_coverage_pct'] == 22.0
+    assert conflicting['disagreement_pct'] == 100.0
+    assert conflicting['expected_pct_move'] == 0.0
+    assert conflicting['confidence'] < missing['confidence']
 
 
 # ---------------------------------------------------------------------------
@@ -371,8 +502,10 @@ def test_the_warmer_logs_with_the_settings_and_stores_the_counts(db, snapshot, p
 
     warmer_service._auto_log([{'symbol': 'AAPL'}, {'name': 'no symbol'}, {'symbol': 'ETH'}], 3, 'crypto')
 
-    assert warmer_state['last_auto_log'] == {'enabled': True, 'logged': 1, 'already_open': 0,
-                                             'incomplete': 0, 'unavailable': 0, 'failed': 0}
+    assert warmer_state['last_auto_log'] == {
+        'enabled': True, 'logged': 1, 'random_slice': 0, 'excluded_type': 0,
+        'already_open': 0, 'incomplete': 0, 'unavailable': 0, 'failed': 0,
+    }
     assert predictor.calls == [('AAPL', 7, 'crypto')]
 
 
@@ -386,27 +519,31 @@ def test_the_warmer_loop_logs_after_scoring_a_batch(monkeypatch):
     monkeypatch.setattr(warmer_service, 'get_total_batches', lambda size, market: 4)
     monkeypatch.setattr(warmer_service, 'get_batch_slice', lambda batch, size, market: [{'symbol': 'BTC'}])
     monkeypatch.setattr(settings, 'warmer_interval_seconds', 0)
+    monkeypatch.setenv('MRD_AUTOLOG_RANDOM_SLICE_PCT', '100')
 
-    def score(rows):
-        calls.append(('score', rows))
+    def score(rows, force_full_symbols=()):
+        calls.append(('score', rows, force_full_symbols))
         if len(calls) > 2:  # the loop never logged; stop instead of spinning
             stop.set()
 
     monkeypatch.setattr(warmer_service, 'score_symbol_rows', score)
 
-    def auto_log(rows, batch, market):
-        calls.append(('log', rows, batch, market))
+    def auto_log(rows, batch, market, random_slice_symbols=None):
+        calls.append(('log', rows, batch, market, random_slice_symbols))
         stop.set()
 
     monkeypatch.setattr(warmer_service, '_auto_log', auto_log)
 
     warmer_service._loop()
 
-    assert calls == [('score', [{'symbol': 'BTC'}]), ('log', [{'symbol': 'BTC'}], 0, 'crypto')]
+    assert calls == [
+        ('score', [{'symbol': 'BTC'}], ['BTC']),
+        ('log', [{'symbol': 'BTC'}], 0, 'crypto', ['BTC']),
+    ]
 
 
 def test_a_warmer_failure_is_recorded_and_warned_about_once(warmer_state, monkeypatch, caplog):
-    def broken(symbols, market='stocks', forward_days=None, max_new=None):
+    def broken(symbols, market='stocks', forward_days=None, max_new=None, **kwargs):
         raise sqlite3.OperationalError('database is locked')
 
     monkeypatch.setattr(tracker, 'auto_log_scan_predictions', broken)
@@ -425,11 +562,11 @@ def test_the_warning_returns_after_a_success(db, snapshot, predictor, warmer_sta
     real = tracker.auto_log_scan_predictions
     outcomes = iter([RuntimeError('boom'), None, RuntimeError('boom')])
 
-    def flaky(symbols, market='stocks', forward_days=None, max_new=None):
+    def flaky(symbols, market='stocks', forward_days=None, max_new=None, **kwargs):
         outcome = next(outcomes)
         if outcome is not None:
             raise outcome
-        return real(symbols, market=market)
+        return real(symbols, market=market, **kwargs)
 
     monkeypatch.setattr(tracker, 'auto_log_scan_predictions', flaky)
 
@@ -447,7 +584,10 @@ def test_system_status_shows_the_last_auto_log(warmer_state, monkeypatch):
     app = FastAPI()
     app.include_router(status_route.router)
     client = TestClient(app)
-    counts = {'enabled': True, 'logged': 3, 'already_open': 12, 'incomplete': 10, 'unavailable': 0, 'failed': 0}
+    counts = {
+        'enabled': True, 'logged': 3, 'random_slice': 1, 'excluded_type': 2,
+        'already_open': 12, 'incomplete': 10, 'unavailable': 0, 'failed': 0,
+    }
     monkeypatch.setitem(warmer_state, 'market', 'crypto')
     monkeypatch.setitem(warmer_state, 'last_auto_log', counts)
 

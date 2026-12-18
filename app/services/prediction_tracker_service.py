@@ -36,8 +36,9 @@ Hit rules (the pure functions below)
 Evaluation (evaluate_expired_predictions) reads Yahoo's daily chart
 through the shared provider budget: one request per symbol per pass,
 period1 two days before created_at, splits included. A session counts
-once it is final (17:00 New York for stocks, 01:00 UTC the next day for
-crypto). Rate limits, network errors, a denied budget and sessions
+once it is final (19:00 New York by default for stocks, configurable
+with MRD_CLOSE_FINAL_HOUR_NY, or 01:00 UTC the next day for crypto).
+Rate limits, network errors, a denied budget and sessions
 still in progress leave the row open and skip it for
 retry_backoff_seconds. A missing symbol, or no close within seven days
 of the expiry, marks it unresolved. start_evaluator runs one batch
@@ -54,6 +55,8 @@ import json
 import logging
 import math
 import os
+import random
+import re
 import sqlite3
 import statistics
 import threading
@@ -152,6 +155,8 @@ _CREATE_TABLE = '''
       magnitude_hit INTEGER,
       unresolved_reason TEXT,
       resolved_at TEXT,
+      direction_source TEXT,
+      sample_origin TEXT,
       UNIQUE(symbol, anchor_price, created_at)
     )
 '''
@@ -168,6 +173,8 @@ _ADDED_COLUMNS: tuple[tuple[str, str], ...] = (
     ('magnitude_hit', 'INTEGER'),
     ('unresolved_reason', 'TEXT'),
     ('resolved_at', 'TEXT'),
+    ('direction_source', 'TEXT'),
+    ('sample_origin', 'TEXT'),
 )
 
 _INDEXES = (
@@ -199,6 +206,10 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
     for name, kind in _ADDED_COLUMNS:
         if name not in present:
             conn.execute(f'ALTER TABLE saved_predictions ADD COLUMN {name} {kind}')
+    conn.execute(
+        "UPDATE saved_predictions SET direction_source = 'composite_legacy' "
+        "WHERE direction_source IS NULL OR TRIM(direction_source) = ''"
+    )
     for statement in _INDEXES:
         conn.execute(statement)
     legacy = conn.execute(
@@ -322,6 +333,16 @@ def magnitude_hit(error: Any, tolerance_pct: float | None = None) -> bool | None
     return abs(value) <= tol
 
 
+def _normalize_direction(value: Any) -> str:
+    """Map the price-model direction label to the tracker's canonical direction."""
+    label = str(value or '').strip().lower()
+    if label in ('bull', 'bullish', 'up'):
+        return 'bull'
+    if label in ('bear', 'bearish', 'down'):
+        return 'bear'
+    return 'neutral'
+
+
 def score_prediction(
     row: dict[str, Any],
     actual_close: Any,
@@ -385,8 +406,10 @@ def save_prediction(payload: dict[str, Any]) -> dict[str, Any]:
         log.debug('prediction_tracker: derived target_price=%.2f from anchor=%.2f direction=%s',
                   target, anchor, direction)
 
-    direction = (payload.get('direction') or '').lower()
-    if direction not in DIRECTIONS:
+    raw_direction = (payload.get('direction') or '').lower()
+    if raw_direction in ('bull', 'bullish', 'up', 'bear', 'bearish', 'down', 'neutral'):
+        direction = _normalize_direction(raw_direction)
+    else:
         # Derive from sign of (target - anchor) if not explicit.
         delta = target - anchor
         direction = 'bull' if delta > 0 else ('bear' if delta < 0 else 'neutral')
@@ -416,6 +439,9 @@ def save_prediction(payload: dict[str, Any]) -> dict[str, Any]:
     source = (payload.get('source') or 'user').strip().lower()
     if source not in SOURCES:
         source = 'user'
+    sample_origin = payload.get('sample_origin')
+    if sample_origin not in ('ranked', 'random_slice'):
+        sample_origin = None
 
     try:
         with _db() as c:
@@ -423,12 +449,12 @@ def save_prediction(payload: dict[str, Any]) -> dict[str, Any]:
                 INSERT INTO saved_predictions
                   (id, symbol, market, anchor_price, target_price, direction,
                    confidence_pct, forward_days, expires_at, notes,
-                   created_at, full_payload, status, source)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?)
+                   created_at, full_payload, status, source, direction_source, sample_origin)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, 'price_model', ?)
             ''', (
                 pred_id, sym, market, anchor, target, direction,
                 confidence_pct, forward_days, expires_dt.isoformat(), notes,
-                created_at.isoformat(), full_payload_json, source,
+                created_at.isoformat(), full_payload_json, source, sample_origin,
             ))
     except sqlite3.IntegrityError as exc:
         # Nothing was stored, so do not hand back a row that looks saved.
@@ -452,6 +478,8 @@ def save_prediction(payload: dict[str, Any]) -> dict[str, Any]:
         'created_at': created_at.isoformat(),
         'status': 'open',
         'source': source,
+        'direction_source': 'price_model',
+        'sample_origin': sample_origin,
     }
 
 
@@ -467,6 +495,7 @@ LIST_COLUMNS = (
     'created_at', 'expires_at', 'evaluated_at', 'actual_close',
     'actual_close_date', 'actual_return_pct', 'error_pct',
     'directional_hit', 'magnitude_hit', 'unresolved_reason',
+    'direction_source', 'sample_origin',
 )
 
 
@@ -563,6 +592,22 @@ def _pct(hits: int, total: int) -> float | None:
     return round(100.0 * hits / total, 1) if total else None
 
 
+def _magnitude_group(rows: list[sqlite3.Row], *, flat: bool) -> dict[str, Any]:
+    """Magnitude hit rate for evaluated rows with flat or moving targets."""
+    group = []
+    for row in rows:
+        if row['status'] != 'evaluated' or row['magnitude_hit'] is None:
+            continue
+        is_flat = math.isclose(
+            float(row['target_price']), float(row['anchor_price']),
+            rel_tol=1e-9, abs_tol=1e-12,
+        )
+        if is_flat is flat:
+            group.append(row['magnitude_hit'])
+    hits = sum(1 for hit in group if hit)
+    return {'count': len(group), 'hits': hits, 'accuracy_pct': _pct(hits, len(group))}
+
+
 def _rates(rows: list[sqlite3.Row]) -> dict[str, Any]:
     """Counts and hit rates over a set of rows; percentages are None without a sample."""
     evaluated = [r for r in rows if r['status'] == 'evaluated']
@@ -577,6 +622,8 @@ def _rates(rows: list[sqlite3.Row]) -> dict[str, Any]:
         'directional_hits': sum(1 for h in directional if h),
         'directional_accuracy_pct': _pct(sum(1 for h in directional if h), len(directional)),
         'magnitude_accuracy_pct': _pct(sum(1 for h in magnitude if h), len(magnitude)),
+        'magnitude_flat': _magnitude_group(rows, flat=True),
+        'magnitude_moving': _magnitude_group(rows, flat=False),
     }
 
 
@@ -596,7 +643,8 @@ def accuracy_stats(market: str | None = None, source: str | None = None) -> dict
     bull_accuracy_pct, bear_accuracy_pct, expired_only) describe the
     directional sample and use 0.0 for an empty one, as before.
     """
-    query = ('SELECT status, direction, source, directional_hit, magnitude_hit, error_pct '
+    query = ('SELECT status, direction, source, direction_source, sample_origin, '
+             'anchor_price, target_price, directional_hit, magnitude_hit, error_pct '
              'FROM saved_predictions')
     params: list[Any] = []
     if market:
@@ -604,7 +652,8 @@ def accuracy_stats(market: str | None = None, source: str | None = None) -> dict
         params.append(market.lower())
     with _db() as c:
         market_rows = c.execute(query, params).fetchall()
-    rows = [r for r in market_rows if not source or r['source'] == source]
+    all_rows = [r for r in market_rows if not source or r['source'] == source]
+    rows = [r for r in all_rows if r['direction_source'] == 'price_model']
 
     overall = _rates(rows)
     errors = [abs(r['error_pct']) for r in rows
@@ -625,7 +674,10 @@ def accuracy_stats(market: str | None = None, source: str | None = None) -> dict
 
     by_source: dict[str, dict[str, Any]] = {}
     for kind in SOURCES:
-        rates = _rates([r for r in market_rows if r['source'] == kind])
+        rates = _rates([
+            r for r in market_rows
+            if r['source'] == kind and r['direction_source'] == 'price_model'
+        ])
         by_source[kind] = {
             key: rates[key] for key in (
                 'total_saved', 'open', 'evaluated', 'unresolved',
@@ -633,18 +685,49 @@ def accuracy_stats(market: str | None = None, source: str | None = None) -> dict
             )
         }
 
+    by_direction_source: dict[str, dict[str, Any]] = {}
+    for kind in ('price_model', 'composite_legacy'):
+        rates = _rates([r for r in all_rows if r['direction_source'] == kind])
+        by_direction_source[kind] = {
+            key: rates[key] for key in (
+                'total_saved', 'open', 'evaluated', 'unresolved',
+                'directional_accuracy_pct', 'magnitude_accuracy_pct',
+                'magnitude_flat', 'magnitude_moving',
+            )
+        }
+
+    by_sample_origin: dict[str, dict[str, Any]] = {}
+    for kind in ('ranked', 'random_slice'):
+        rates = _rates([
+            r for r in market_rows
+            if r['source'] == 'auto_scan'
+            and r['direction_source'] == 'price_model'
+            and r['sample_origin'] == kind
+        ])
+        by_sample_origin[kind] = {
+            key: rates[key] for key in (
+                'total_saved', 'open', 'evaluated', 'unresolved',
+                'directional_accuracy_pct', 'magnitude_accuracy_pct',
+                'magnitude_flat', 'magnitude_moving',
+            )
+        }
+
     return {
-        'total_saved': overall['total_saved'],
-        'open': overall['open'],
-        'evaluated': overall['evaluated'],
-        'unresolved': overall['unresolved'],
+        'total_saved': len(all_rows),
+        'open': sum(1 for r in all_rows if r['status'] == 'open'),
+        'evaluated': sum(1 for r in all_rows if r['status'] == 'evaluated'),
+        'unresolved': sum(1 for r in all_rows if r['status'] == 'unresolved'),
         'directional_accuracy_pct': overall['directional_accuracy_pct'],
         'magnitude_accuracy_pct': overall['magnitude_accuracy_pct'],
+        'magnitude_flat': overall['magnitude_flat'],
+        'magnitude_moving': overall['magnitude_moving'],
         'mean_abs_error_pct': round(statistics.fmean(errors), 2) if errors else None,
         'median_abs_error_pct': round(statistics.median(errors), 2) if errors else None,
         'magnitude_tolerance_pct': magnitude_tolerance_pct(),
         'by_direction': by_direction,
         'by_source': by_source,
+        'by_direction_source': by_direction_source,
+        'by_sample_origin': by_sample_origin,
         'filters': {'market': market, 'source': source},
         # Legacy keys.
         'total_predictions': overall['directional_total'],
@@ -661,16 +744,29 @@ def accuracy_stats(market: str | None = None, source: str | None = None) -> dict
 # Evaluation
 # ---------------------------------------------------------------------------
 
-# A stock session's close is final an hour after the 16:00 New York close;
-# a crypto day (UTC) an hour after midnight.
-STOCK_CLOSE_FINAL_LOCAL = clock_time(17, 0)
+# A crypto day (UTC) is final an hour after midnight.
 CRYPTO_CLOSE_GRACE = timedelta(hours=1)
-# How long after expiry a missing close is still worth waiting for, and
-# how far after the expiry date a close may fall and still count.
-NO_CLOSE_GIVE_UP = timedelta(days=7)
-MAX_CLOSE_GAP_DAYS = 7
-
 HISTORY_URL = 'https://query1.finance.yahoo.com/v8/finance/chart/{symbol}'
+
+
+def eval_max_gap_days() -> int:
+    """Shared wait and session-gap limit for missing prediction closes."""
+    raw = os.environ.get('MRD_EVAL_MAX_GAP_DAYS', '7').strip()
+    try:
+        days = int(raw)
+    except ValueError:
+        return 7
+    return days if days >= 0 else 7
+
+
+def close_final_hour_ny() -> int:
+    """New York hour at which a stock session's close is considered final."""
+    raw = os.environ.get('MRD_CLOSE_FINAL_HOUR_NY', '19').strip()
+    try:
+        hour = int(raw)
+    except ValueError:
+        return 19
+    return hour if 0 <= hour <= 23 else 19
 
 
 @dataclass(frozen=True)
@@ -697,14 +793,18 @@ PriceFn = Callable[[dict], 'float | CloseLookup | None']
 def session_is_final(session: date, market: str | None, now: datetime) -> bool:
     """Whether a daily bar's close can still change at `now`.
 
-    Stocks: final from 17:00 New York time on the session date. Crypto:
+    Stocks: final from MRD_CLOSE_FINAL_HOUR_NY (default 19:00) New York
+    time on the session date. Crypto:
     final from 01:00 UTC on the next day.
     """
     if (market or '').lower() == 'crypto':
         final_at = datetime.combine(session + timedelta(days=1), clock_time(0), tzinfo=timezone.utc)
         final_at += CRYPTO_CLOSE_GRACE
     else:
-        final_at = datetime.combine(session, STOCK_CLOSE_FINAL_LOCAL, tzinfo=ZoneInfo(quote_math.DEFAULT_TZ))
+        final_at = datetime.combine(
+            session, clock_time(close_final_hour_ny(), 0),
+            tzinfo=ZoneInfo(quote_math.DEFAULT_TZ),
+        )
     return now >= final_at
 
 
@@ -720,7 +820,7 @@ def close_from_history(history: dict, row: dict, now: datetime) -> CloseLookup:
     The first bar dated on or after the expiry date is used. A bar from
     a session that is not final yet means retry. No bar at all means
     retry for NO_CLOSE_GIVE_UP after the expiry, then unresolved. A
-    first bar more than MAX_CLOSE_GAP_DAYS after the expiry date
+    first bar more than MRD_EVAL_MAX_GAP_DAYS after the expiry date
     (a halt or delisting) is unresolved.
     """
     market = row.get('market')
@@ -733,11 +833,11 @@ def close_from_history(history: dict, row: dict, now: datetime) -> CloseLookup:
         if day is not None and day >= target and quote_math.price(close) is not None
     )
     if not bars:
-        if now - expires < NO_CLOSE_GIVE_UP:
+        if now - expires < timedelta(days=eval_max_gap_days()):
             return CloseLookup(reason='no_close_yet', retry=True)
         return CloseLookup(reason='no_close_after_expiry')
     session, close = bars[0]
-    if (session - target).days > MAX_CLOSE_GAP_DAYS:
+    if (session - target).days > eval_max_gap_days():
         return CloseLookup(reason='no_close_near_expiry')
     if not session_is_final(session, market, now):
         return CloseLookup(reason='session_not_closed', retry=True)
@@ -1089,13 +1189,43 @@ def stop_evaluator(timeout: float = 5.0) -> None:
 # ---------------------------------------------------------------------------
 
 def _direction_from_prediction(pred: dict) -> str:
-    """bull, bear or neutral from predict_price's composite_direction (Bullish, Bearish, Neutral)."""
-    label = str(pred.get('composite_direction') or '').strip().lower()
-    if 'bull' in label:
-        return 'bull'
-    if 'bear' in label:
-        return 'bear'
-    return 'neutral'
+    """The tracker's canonical direction from predict_price's own label."""
+    return _normalize_direction(pred.get('direction'))
+
+
+def auto_log_random_slice_pct() -> float:
+    """Percent of warmer-batch symbols to sample regardless of rank."""
+    raw = os.environ.get('MRD_AUTOLOG_RANDOM_SLICE_PCT', '10').strip()
+    try:
+        value = float(raw)
+    except ValueError:
+        return 10.0
+    return value if math.isfinite(value) and 0 <= value <= 100 else 10.0
+
+
+def _excluded_instrument(symbol: str, name: str | None = None) -> bool:
+    from app.services.options_chain_service import _no_options_suffix
+
+    return _no_options_suffix(symbol) or bool(
+        re.search(r'\b(?:warrants?|rights?|units?)\b', str(name or ''), re.IGNORECASE)
+    )
+
+
+def select_random_slice_symbols(
+    symbols: Iterable[Any],
+    rng: random.Random | None = None,
+) -> list[str]:
+    """Choose a reproducible-capable random subset from a warmer batch."""
+    eligible: list[str] = []
+    for item in symbols or ():
+        raw = item.get('symbol') if isinstance(item, dict) else item
+        sym = str(raw or '').strip().upper()
+        name = item.get('name') if isinstance(item, dict) else None
+        if sym and sym not in eligible and not _excluded_instrument(sym, name):
+            eligible.append(sym)
+    size = int(round(len(eligible) * auto_log_random_slice_pct() / 100.0))
+    chooser = rng or random
+    return chooser.sample(eligible, min(size, len(eligible)))
 
 
 def auto_log_scan_predictions(
@@ -1103,14 +1233,16 @@ def auto_log_scan_predictions(
     market: str = 'stocks',
     forward_days: int | None = None,
     max_new: int | None = None,
+    *,
+    random_slice_symbols: Iterable[str] | None = None,
+    rng: random.Random | None = None,
 ) -> dict[str, Any]:
     """Log scanner predictions (source 'auto_scan') for fully scored symbols.
 
     The warmer loop calls this after each batch with the batch's symbols
-    (strings, or rows with a 'symbol' key). It walks the whole universe
-    with no human choice involved, so these rows are the unbiased sample
-    that accuracy_stats reports under by_source.auto_scan; manual saves
-    are selection-biased.
+    (strings, or rows with a 'symbol' key). Ranked full-depth rows are
+    tracked separately from the random slice, which is the unbiased
+    baseline; manual saves are selection-biased.
 
     A symbol is skipped while an auto_scan prediction for it in that market
     is still running (open and not yet expired), so each symbol has one
@@ -1125,35 +1257,48 @@ def auto_log_scan_predictions(
     most `max_new` predictions are saved per call.
 
     Each row stores predict_price's current_price as the anchor, its
-    target_price and confidence, and the composite direction (Bullish,
-    Bearish or Neutral become bull, bear or neutral), with the whole
-    prediction in full_payload. forward_days and max_new default to
+    target_price, confidence and direction, with the whole prediction
+    and sample origin in full_payload. forward_days and max_new default to
     settings.auto_log_predictions_forward_days and
     settings.auto_log_predictions_max_new_per_cycle, and
     settings.auto_log_predictions_enabled turns logging off.
 
-    Returns counts: logged, already_open, incomplete, unavailable and
-    failed, plus enabled.
+    Returns counts including logged, random_slice, excluded_type,
+    already_open, incomplete, unavailable and failed, plus enabled.
     """
     from app.config import settings
 
     counts: dict[str, Any] = {
         'enabled': bool(settings.auto_log_predictions_enabled),
-        'logged': 0, 'already_open': 0, 'incomplete': 0, 'unavailable': 0, 'failed': 0,
+        'logged': 0, 'random_slice': 0, 'excluded_type': 0,
+        'already_open': 0, 'incomplete': 0, 'unavailable': 0, 'failed': 0,
     }
     if not counts['enabled']:
         return counts
     mkt = 'crypto' if str(market or '').strip().lower() == 'crypto' else 'stocks'
     days = int(settings.auto_log_predictions_forward_days if forward_days is None else forward_days)
     limit = int(settings.auto_log_predictions_max_new_per_cycle if max_new is None else max_new)
-    wanted: list[str] = []
+    wanted: list[tuple[str, str | None]] = []
+    seen: set[str] = set()
     for item in symbols or ():
         raw = item.get('symbol') if isinstance(item, dict) else item
         sym = str(raw or '').strip().upper()
-        if sym and sym not in wanted:
-            wanted.append(sym)
+        name = item.get('name') if isinstance(item, dict) else None
+        if sym and sym not in seen:
+            seen.add(sym)
+            if _excluded_instrument(sym, name):
+                counts['excluded_type'] += 1
+            else:
+                wanted.append((sym, str(name) if name else None))
     if limit <= 0 or days <= 0 or not wanted:
         return counts
+
+    random_candidates = list(random_slice_symbols) if random_slice_symbols is not None else (
+        select_random_slice_symbols(
+            [{'symbol': sym, 'name': name} for sym, name in wanted], rng=rng,
+        )
+    )
+    random_set = {str(sym).strip().upper() for sym in random_candidates}
 
     with _db() as c:
         running = {r[0] for r in c.execute(
@@ -1165,13 +1310,22 @@ def auto_log_scan_predictions(
     from app.services.price_prediction_service import predict_price
     from app.services.snapshot_store import lookup_snapshot_row
 
-    for sym in wanted:
+    ordered = (
+        [(sym, name) for sym, name in wanted if sym in random_set]
+        + [(sym, name) for sym, name in wanted if sym not in random_set]
+    )
+    for sym, name in ordered:
         if counts['logged'] >= limit:
             break
         if sym in running:
             counts['already_open'] += 1
             continue
-        incomplete, _reason = _snapshot_is_incomplete(lookup_snapshot_row(sym, mkt))
+        snap_row = lookup_snapshot_row(sym, mkt)
+        snapshot_name = snap_row.get('name') if isinstance(snap_row, dict) else None
+        if _excluded_instrument(sym, name or snapshot_name):
+            counts['excluded_type'] += 1
+            continue
+        incomplete, _reason = _snapshot_is_incomplete(snap_row)
         if incomplete:
             counts['incomplete'] += 1
             continue
@@ -1186,6 +1340,9 @@ def auto_log_scan_predictions(
         if not isinstance(pred, dict) or pred.get('status') != 'ok' or anchor is None or target is None:
             counts['unavailable'] += 1
             continue
+        origin = 'random_slice' if sym in random_set else 'ranked'
+        full_payload = dict(pred)
+        full_payload['sample_origin'] = origin
         try:
             save_prediction({
                 'symbol': sym,
@@ -1195,14 +1352,17 @@ def auto_log_scan_predictions(
                 'direction': _direction_from_prediction(pred),
                 'confidence_pct': quote_math.amount(pred.get('confidence')),
                 'forward_days': days,
-                'full_payload': pred,
+                'full_payload': full_payload,
                 'source': 'auto_scan',
+                'sample_origin': origin,
             })
         except (ValueError, RuntimeError) as exc:
             log.warning('prediction tracker: could not log %s: %s', sym, exc)
             counts['failed'] += 1
             continue
         counts['logged'] += 1
+        if origin == 'random_slice':
+            counts['random_slice'] += 1
     if counts['logged']:
         log.info('prediction tracker: logged %d scanner predictions (%s)', counts['logged'], mkt)
     return counts
