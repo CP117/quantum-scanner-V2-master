@@ -516,6 +516,24 @@ def test_a_failing_lookup_does_not_stop_the_pass(db):
     assert out['retry_reasons'] == {'lookup_error:RuntimeError': 1}
 
 
+def test_a_pass_stops_between_rows_once_shutdown_begins(db, monkeypatch):
+    from app.services import runtime
+    for symbol in ('A', 'B', 'C'):
+        _save(symbol)
+    stopping = threading.Event()
+    monkeypatch.setattr(runtime, 'stopping', stopping.is_set)
+    seen = []
+
+    def price_fn(row):
+        seen.append(row['symbol'])
+        stopping.set()  # shutdown begins during the first lookup
+        return 101.0
+
+    out = tracker.evaluate_expired_predictions(now=T0 + timedelta(days=20), price_fn=price_fn)
+    assert seen == ['A']
+    assert (out['checked'], out['evaluated'], out['still_open']) == (1, 1, 2)
+
+
 @pytest.mark.parametrize('price', [0, -3.0, float('nan'), 'abc'])
 def test_an_unusable_price_is_unresolved(db, price):
     pred = _save('ODD')
@@ -598,12 +616,10 @@ def _evaluator_threads():
 
 
 @pytest.fixture
-def evaluator(monkeypatch):
-    monkeypatch.setenv('MRD_START_BACKGROUND', '1')
+def evaluator():
     yield
     tracker.stop_evaluator()
-    tracker._EVALUATOR['thread'] = None
-    tracker._EVALUATOR_STOP.clear()
+    assert _evaluator_threads() == []
 
 
 def test_the_evaluator_defaults_to_every_15_minutes_after_two():
@@ -612,20 +628,20 @@ def test_the_evaluator_defaults_to_every_15_minutes_after_two():
     assert (params['interval_seconds'].default, params['initial_delay_seconds'].default) == (900, 120)
 
 
-def test_start_evaluator_respects_the_background_switch(monkeypatch):
-    monkeypatch.setenv('MRD_START_BACKGROUND', '0')
-    assert tracker.start_evaluator() is False
+def test_the_evaluator_is_not_running_after_import():
+    # Phase 5: nothing starts at import; the lifespan starts the evaluator
+    # only when MRD_START_BACKGROUND is on, and conftest.py turns it off.
     assert _evaluator_threads() == []
 
 
 def test_start_evaluator_runs_one_named_daemon_thread(evaluator, monkeypatch):
     ran = threading.Event()
     monkeypatch.setattr(tracker, 'evaluate_expired_predictions', lambda: ran.set())
-    assert tracker.start_evaluator(interval_seconds=3600, initial_delay_seconds=0) is True
+    handle = tracker.start_evaluator(interval_seconds=3600, initial_delay_seconds=0)
     assert ran.wait(5)
     (thread,) = _evaluator_threads()
-    assert thread.daemon
-    assert tracker.start_evaluator(interval_seconds=3600, initial_delay_seconds=0) is True
+    assert thread.daemon and handle.thread is thread
+    assert tracker.start_evaluator(interval_seconds=3600, initial_delay_seconds=0) is handle
     assert _evaluator_threads() == [thread]
     tracker.stop_evaluator()
     assert not thread.is_alive()
@@ -645,7 +661,7 @@ def test_the_evaluator_can_start_again_after_a_stop(evaluator, monkeypatch):
     monkeypatch.setattr(tracker, 'evaluate_expired_predictions', lambda: ran.set())
     tracker.start_evaluator(interval_seconds=3600, initial_delay_seconds=30)
     tracker.stop_evaluator()
-    assert tracker.start_evaluator(interval_seconds=3600, initial_delay_seconds=0) is True
+    assert tracker.start_evaluator(interval_seconds=3600, initial_delay_seconds=0).alive
     assert ran.wait(5)
 
 

@@ -47,7 +47,7 @@ from threading import Lock
 
 import requests
 
-from app.services import quote_math
+from app.services import quote_math, runtime
 from app.services.providers.base import count_error, count_rate_limit, count_timeout
 from app.utils.time import utcnowiso
 
@@ -76,7 +76,9 @@ def _get_pool() -> ThreadPoolExecutor:
     global _pool
     with _pool_lock:
         if _pool is None:
-            _pool = ThreadPoolExecutor(max_workers=_POOL_WORKERS, thread_name_prefix='stooq')
+            _pool = runtime.REGISTRY.register_executor(
+                'stooq', ThreadPoolExecutor(max_workers=_POOL_WORKERS, thread_name_prefix='stooq'),
+            )
         return _pool
 
 

@@ -34,13 +34,13 @@ import traceback
 from datetime import datetime, timezone
 from pathlib import Path
 
+from app.services import runtime
 from app.services.thread_monitor import check_thread_alarm, thread_summary
 
 log = logging.getLogger('app.wedge_watchdog')
 
 _DUMP_PATH = Path(__file__).resolve().parent.parent.parent / 'data' / 'wedge_watchdog.json'
 _INTERVAL_SECONDS = 30.0
-_thread: threading.Thread | None = None
 _stop = threading.Event()
 
 
@@ -137,23 +137,25 @@ def _dump_once() -> None:
         log.warning('wedge_watchdog: failed to write %s: %s', _DUMP_PATH, exc)
 
 
+WATCHDOG_THREAD_NAME = 'wedge-watchdog'
+
+
 def _loop() -> None:
     log.info('wedge_watchdog: started (interval=%.1fs, path=%s)', _INTERVAL_SECONDS, _DUMP_PATH)
     while not _stop.is_set():
         _dump_once()
+        runtime.REGISTRY.heartbeat(WATCHDOG_THREAD_NAME)
         _stop.wait(_INTERVAL_SECONDS)
     log.info('wedge_watchdog: stopped')
 
 
-def start_wedge_watchdog() -> bool:
-    """Idempotent. Safe to call from main.py at module import time."""
-    global _thread
-    if _thread is not None and _thread.is_alive():
-        return True
-    _stop.clear()
-    _thread = threading.Thread(target=_loop, name='wedge-watchdog', daemon=True)
-    _thread.start()
-    return True
+def start_wedge_watchdog() -> runtime.ServiceHandle:
+    """Start the watchdog unless it already runs; returns its handle. The lifespan calls it."""
+    return runtime.REGISTRY.start(WATCHDOG_THREAD_NAME, _loop, stop_event=_stop)
+
+
+def stop_wedge_watchdog(timeout: float = 5.0) -> bool:
+    return runtime.REGISTRY.stop(WATCHDOG_THREAD_NAME, timeout)
 
 
 def get_last_dump_age_seconds() -> float | None:

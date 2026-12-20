@@ -26,7 +26,7 @@ from app.services.providers.base import (
     count_rate_limit,
     count_timeout,
 )
-from app.services import quote_math
+from app.services import quote_math, runtime
 from app.utils.time import utcnowiso
 
 log = logging.getLogger('app.providers.yahoo_chart')
@@ -44,7 +44,9 @@ _TIMEOUT = 6.0
 # starve new work — the pool naturally heals as OS-level socket
 # timeouts release worker slots.
 from concurrent.futures import ThreadPoolExecutor as _YahooChartTpe
-_POOL = _YahooChartTpe(max_workers=20, thread_name_prefix='yahoo-chart')
+_POOL = runtime.REGISTRY.register_executor(
+    'yahoo-chart', _YahooChartTpe(max_workers=20, thread_name_prefix='yahoo-chart'),
+)
 
 
 def _fetch_one(sym: str, captured_at: str) -> tuple[str, dict | None]:

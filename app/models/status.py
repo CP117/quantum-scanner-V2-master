@@ -41,6 +41,8 @@ class WarmerStatus(BaseModel):
     market: str = 'stocks'
     # Counts from the last auto_log_scan_predictions() call, or {'error': ...}.
     last_auto_log: dict | None = None
+    # Scoring batches that raised since startup.
+    batch_errors: int = 0
 
 
 class DefaultedFieldsSnapshot(BaseModel):
@@ -97,4 +99,10 @@ class SystemStatusEnvelope(BaseModel):
     # the 10 most common name prefixes, the MRD_THREAD_ALARM threshold and
     # level (ok, warning, error) and process RSS in MB.
     threads: dict[str, Any] = Field(default_factory=dict)
+    # Phase 5: background services started by the lifespan (name, alive,
+    # daemon, starts, started_at, finished_at, last_heartbeat, last_error),
+    # the registered executors (name, live threads, shut_down), whether
+    # MRD_START_BACKGROUND allows them (enabled) and whether shutdown has
+    # begun (stopping). No services when MRD_START_BACKGROUND=0.
+    background: dict[str, Any] = Field(default_factory=dict)
     state: str = "ok"

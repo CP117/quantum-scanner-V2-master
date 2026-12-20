@@ -34,6 +34,9 @@ from collections import OrderedDict
 from pathlib import Path
 from typing import Optional
 
+from app.services import runtime
+from app.utils.atomic_write import write_text_atomic
+
 log = logging.getLogger('app.tier_cache_store')
 
 # ---------------------------------------------------------------------------
@@ -196,12 +199,13 @@ def _flush_dirty_shards() -> int:
             fp = d / f'{letter}.json'
             with _t3_shards_lock:
                 data_copy = dict(shard['data'])
-            fp.write_text(json.dumps(data_copy, separators=(',', ':')), encoding='utf-8')
+            write_text_atomic(fp, json.dumps(data_copy, separators=(',', ':')))
             with _t3_shards_lock:
                 _t3_shards[letter]['dirty'] = False
             flushed += 1
-        except Exception:  # noqa: BLE001
-            log.debug('tier_cache_store: failed to flush shard %s', letter, exc_info=True)
+        except Exception as exc:  # noqa: BLE001 - the shard stays dirty for the next flush
+            log.warning('tier_cache_store: failed to flush shard %s: %s: %s',
+                        letter, type(exc).__name__, exc)
     return flushed
 
 
@@ -210,16 +214,23 @@ def flush_tier3_summaries() -> int:
     return _flush_dirty_shards()
 
 
+FLUSHER_THREAD_NAME = 'tier3-cache-flusher'
+_flush_stop = threading.Event()
+
+
 def _flush_loop() -> None:
-    """Background daemon: flush dirty Tier 3 shards every _t3_flush_interval_s."""
-    while True:
-        time.sleep(_t3_flush_interval_s)
+    """Background loop: flush dirty Tier 3 shards every _t3_flush_interval_s until stopped.
+
+    Shutdown calls flush_tier3_summaries() once more after this loop ends.
+    """
+    while not _flush_stop.wait(_t3_flush_interval_s):
         try:
             n = _flush_dirty_shards()
             if n:
                 log.debug('tier_cache_store: flushed %d Tier 3 shards to disk', n)
-        except Exception:  # noqa: BLE001
-            log.debug('tier_cache_store: flush loop error', exc_info=True)
+        except Exception as exc:  # noqa: BLE001 - the next tick retries
+            log.warning('tier_cache_store: flush loop error: %s: %s', type(exc).__name__, exc)
+        runtime.REGISTRY.heartbeat(FLUSHER_THREAD_NAME)
 
 
 # ---------------------------------------------------------------------------
@@ -246,17 +257,10 @@ def cache_status() -> dict:
 # ---------------------------------------------------------------------------
 # Module init
 # ---------------------------------------------------------------------------
-_initialized = False
-_init_lock = threading.Lock()
-
-
-def initialize() -> None:
-    """Start the Tier 3 disk-flush background thread.  Idempotent."""
-    global _initialized
-    with _init_lock:
-        if _initialized:
-            return
-        _initialized = True
-    t = threading.Thread(target=_flush_loop, name='tier3-cache-flusher', daemon=True)
-    t.start()
+def initialize() -> runtime.ServiceHandle:
+    """Start the Tier 3 disk-flush background thread. Idempotent; returns its handle."""
+    if runtime.REGISTRY.is_running(FLUSHER_THREAD_NAME):
+        return runtime.REGISTRY.get(FLUSHER_THREAD_NAME)
+    handle = runtime.REGISTRY.start(FLUSHER_THREAD_NAME, _flush_loop, stop_event=_flush_stop)
     log.info('tier_cache_store: disk-flush thread started')
+    return handle

@@ -393,7 +393,9 @@ echo.
 
 REM ---- 8) Run uvicorn -------------------------------------------
 set "PYTHONWARNINGS=ignore::FutureWarning,ignore::DeprecationWarning"
-"%VENV_PY%" -m uvicorn app.main:app --host %BIND_HOST% --port %PORT%
+REM On Ctrl+C, open requests get 3 s to finish; then the app stops its
+REM background services within MRD_SHUTDOWN_TIMEOUT_SECONDS (default 10).
+"%VENV_PY%" -m uvicorn app.main:app --host %BIND_HOST% --port %PORT% --timeout-graceful-shutdown 3
 set "RC=%ERRORLEVEL%"
 
 REM ---- 9) Clean up cloudflared when uvicorn exits ---------------

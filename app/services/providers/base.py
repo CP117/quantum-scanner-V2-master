@@ -10,6 +10,7 @@ from collections import defaultdict
 from threading import Lock
 from typing import Any, Callable, Iterable
 
+from app.services import runtime
 from app.utils.time import utcnow_iso
 
 log = logging.getLogger('app.providers')
@@ -474,16 +475,23 @@ def run_quote_chain(
     """Run providers in cascade.  Each provider only attempts the symbols
     that previous providers have not yet successfully resolved.  Provenance
     is stamped per row via the provider-specific `source` field.
+
+    Phase 5: once the app begins shutting down no further provider is
+    called, and a provider that fails because its executor was shut down
+    under it is not counted as a provider error.
     """
     resolved: dict[str, dict] = {}
     pending = list(symbols)
     for name, fetcher in fetchers:
-        if not pending:
+        if not pending or runtime.stopping():
             break
         record_call(name)
         try:
             payload = fetcher(pending, market) or {}
         except Exception as exc:  # noqa: BLE001
+            if runtime.stopping():
+                log.debug('provider %s stopped by shutdown: %s', name, exc)
+                break
             record_error(name, str(exc))
             log.warning('provider %s raised: %s', name, exc)
             continue
