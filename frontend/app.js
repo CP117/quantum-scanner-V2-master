@@ -291,6 +291,7 @@ async function savePrediction() {
   const notes = notesEl ? (notesEl.value || '').slice(0, 1000) : '';
   if (btn) { btn.disabled = true; btn.textContent = 'Saving\u2026'; }
   try {
+    const forwardDays = Number(payload.forward_days || 10);
     const body = {
       symbol: payload.symbol,
       market,
@@ -300,7 +301,7 @@ async function savePrediction() {
                : payload.direction === 'Bearish' ? 'bear'
                : 'neutral',
       confidence_pct: Number(payload.confidence || 0),
-      forward_days: Number(payload.forward_days || 10),
+      forward_days: forwardDays,
       notes,
       full_payload: payload,
     };
@@ -314,7 +315,7 @@ async function savePrediction() {
       throw new Error(err.detail || `status ${res.status}`);
     }
     if (status) {
-      status.textContent = '\u2713 Saved \u00b7 expires in 10 trading days. View on the Prediction Tracker page.';
+      status.textContent = `\u2713 Saved \u00b7 expires in ${body.forward_days} days. View on the Prediction Tracker page.`;
       status.classList.add('is-ok');
     }
     if (btn) { btn.textContent = 'Saved'; }
@@ -409,6 +410,8 @@ function renderPrediction(payload, horizonLabel = '10-day') {
         ${isAdvanced ? '' : `
         <span>Strength <strong>${fixed(payload.strength_pct, 0)}%</strong></span>
         <span>Agreement <strong>${fixed(payload.agreement_pct, 0)}%</strong></span>
+        <span>Factor coverage <strong>${fixed(payload.family_coverage_pct, 0)}%</strong></span>
+        <span>Conflict (observed) <strong>${fixed(payload.disagreement_pct, 0)}%</strong></span>
         <span>ATR <strong>${fixed(payload.atr_pct, 2)}%</strong> per ${payload.horizon_unit_label || 'day'}</span>
         `}
         ${advancedBadges}
@@ -4197,6 +4200,10 @@ function _renderStatusImpl() {
     if (stooqDiag.network_errors) reasons.push(`${fmtNum(stooqDiag.network_errors)} net-errors`);
     if (stooqDiag.http_errors) reasons.push(`${fmtNum(stooqDiag.http_errors)} HTTP-errors`);
     if (stooqDiag.no_data) reasons.push(`${fmtNum(stooqDiag.no_data)} no-data`);
+    // Phase 2B: refusals that open the circuit straight away.
+    if (stooqDiag.quota_hits) reasons.push('daily quota used up');
+    if (stooqDiag.key_rejected) reasons.push(`${fmtNum(stooqDiag.key_rejected)} key-rejected`);
+    if (stooqDiag.blocked) reasons.push(`${fmtNum(stooqDiag.blocked)} blocked`);
     let circuit = '';
     if (stooqDiag.circuit_open) {
       const rem = Number(stooqDiag.circuit_remaining_seconds || 0);
@@ -4205,7 +4212,7 @@ function _renderStatusImpl() {
       circuit = ` \u00b7 paused${trip} ${remHuman}`;
     }
     stooqNote = reasons.length
-      ? ` <span class="prov-note" title="Stooq is unreachable from this network. ${reasons.join(', ')}. The provider auto-disables with exponential backoff (30m → 1h → 2h → 6h → 24h cap) after 50 consecutive failures.">(${reasons.join(' \u00b7 ')}${circuit})</span>`
+      ? ` <span class="prov-note" title="Stooq is failing from this network: ${reasons.join(', ')}. It pauses with exponential backoff (30m → 1h → 2h → 6h → 24h cap) after 20 consecutive failures, or at once on a refusal; a used-up quota pauses it until 00:00 UTC.">(${reasons.join(' \u00b7 ')}${circuit})</span>`
       : (stooqDiag.circuit_open ? ` <span class="prov-note" title="Circuit breaker open">(paused${stooqDiag.circuit_trip_count ? ' #' + stooqDiag.circuit_trip_count : ''})</span>` : '');
   }
   const providerLines = psEntries

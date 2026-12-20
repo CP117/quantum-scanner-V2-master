@@ -8,13 +8,14 @@ from concurrent.futures import (
     ThreadPoolExecutor as _ScoringTpe,
     TimeoutError as _ScoringFTimeout,
 )
-from typing import Dict, List
+from typing import Dict, Iterable, List
 import yfinance as yf
 from app.config import settings
 from app.services.provider_session import mark_provider_failure, clear_provider_failure, provider_budget_allowance, warm_provider_session
 from app.services.quote_cache import save_quote, get_cached_quote, cached_quote_is_usable, quote_age_seconds
 from app.services.universe_service import filter_supported_provider_rows
 from app.services.crypto_provider_service import fetch_coingecko_snapshot, fetch_coingecko_snapshots
+from app.services import quote_math
 from app.utils.time import utcnowiso, freshness_label_from_age
 
 # Module-level logger.  Used by failure-path code (the `except` branches in
@@ -24,41 +25,85 @@ from app.utils.time import utcnowiso, freshness_label_from_age
 log = logging.getLogger('app.scoring')
 
 # ---------------------------------------------------------------------------
-# Phase 26.34: hard-timeout wrapper for yf.download()
+# yf.download(): a wall-clock ceiling (Phase 26.34) and bounded threads
+# (Phase 4)
 # ---------------------------------------------------------------------------
-# The root cause of the user-reported "pass-2 wedge at 0 % CPU" was here.
-# `yf.download(tickers=..., threads=True, timeout=N)` accepts a `timeout`
-# parameter — but that only applies to *individual* HTTP requests inside
-# yfinance's internal thread pool.  The OVERALL call has no ceiling.  Once
-# Yahoo starts rate-limiting (which happens reliably after the first
-# universal pass builds penalty state), yfinance retries the same hung
-# sockets internally and `yf.download` can block for tens of minutes
-# while every snap-worker waits on it at 0 % CPU.
+# `yf.download(..., timeout=N)` applies N to each HTTP request, not to the
+# whole call. Once Yahoo rate-limits, a download can block for tens of
+# minutes while every snap-worker waits on it at 0 % CPU (the "pass-2
+# wedge"). So each call runs on a small executor and the caller stops
+# waiting after _YF_BATCH_TIMEOUT_SECONDS; the cascade then falls through
+# to the next provider. A Python thread cannot be killed, so an abandoned
+# call keeps its worker until its sockets time out.
 #
-# Fix: route every `yf.download` through a dedicated executor with a
-# wall-clock ceiling.  The hung yfinance internal threads keep running
-# in the background (they're daemon threads — they'll exit when their
-# sockets time out at the OS layer or when the process dies), but the
-# snap-worker is freed at the timeout deadline and falls through to the
-# next provider in the cascade (yahoo-chart → stooq → finnhub).
-#
-# 32 workers: shared by yf.download (called by 2 snap-workers, one per
-# batch) AND yf.Ticker.history() (called by up to 10 dh-prefetch workers
-# concurrently — see daily_history_service.get_daily_history).  When
-# Yahoo hangs, we need enough headroom to absorb the in-flight calls
-# without queueing the next caller behind a dead one.  Each idle
-# thread is ~8 KB of stack — cheap.
-_YF_BATCH_EXECUTOR_LOCK = _threading.Lock()
-_YF_BATCH_EXECUTOR = _ScoringTpe(
-    max_workers=32, thread_name_prefix='yf-batch-timeout',
-)
+# Phase 4: under yfinance 0.2.66 every threaded download started
+# non-daemon `Thread-N (_run_via_pool)` threads through the multitasking
+# package, nothing limited how many downloads ran at once, and the old
+# 32-worker executor (shared with daily history) let abandoned calls pile
+# up. A soak went from about 100 threads to 1,494 in 13 minutes. Now:
+#   * each download gets YF_DOWNLOAD_THREADS workers
+#     (MRD_YF_DOWNLOAD_THREADS, default 4). yfinance 1.8.0 runs them on a
+#     pool of its own, which download() joins before it returns;
+#   * at most YF_MAX_CONCURRENT_DOWNLOADS run at once
+#     (MRD_YF_MAX_CONCURRENT_DOWNLOADS, default 1). A caller waits up to
+#     YF_SLOT_TIMEOUT_SECONDS for a slot, then gets None (counted as
+#     yf_download_busy) and the cascade falls through;
+#   * the executor has one worker more than there are slots, so an
+#     abandoned call can finish in the background without holding up the
+#     next one. While YF_ABANDONED_LIMIT abandoned calls are still running,
+#     new downloads are refused (yf_download_refused).
+# With the defaults this path never holds more than (1 + 1) * (4 + 1) = 10
+# threads: each of the 2 workers, plus the 4 its download starts.
+YF_SLOT_TIMEOUT_SECONDS = 5.0
+YF_ABANDONED_LIMIT = 2
 # 30 s is generous (a healthy batch of 100 symbols completes in 2-6 s)
-# and matches our outer provider-cascade budget.  Overridable via env
-# for operators who hit a faster/slower link.
+# and matches the outer provider-cascade budget.
 _YF_BATCH_TIMEOUT_SECONDS = float(_os.environ.get('YF_BATCH_TIMEOUT_SECONDS', '30.0'))
+_YF_BATCH_EXECUTOR_LOCK = _threading.Lock()
 _YF_BATCH_STATS = {
     'submits': 0, 'completions': 0, 'timeouts': 0, 'errors': 0,
+    'yf_download_busy': 0, 'yf_download_abandoned': 0, 'yf_download_refused': 0,
 }
+_YF_ABANDONED_RUNNING = 0
+_YF_REFUSAL_LOGGED_AT = 0.0
+_YF_REFUSAL_LOG_INTERVAL_SECONDS = 60.0
+
+
+def _env_int(name: str, default: int, *, minimum: int = 1) -> int:
+    raw = _os.environ.get(name)
+    if raw is None or not str(raw).strip():
+        return default
+    try:
+        return max(minimum, int(str(raw).strip()))
+    except ValueError:
+        log.warning('%s=%r is not a whole number; using %d', name, raw, default)
+        return default
+
+
+def configure_yf_download_limits() -> None:
+    """Read MRD_YF_DOWNLOAD_THREADS and MRD_YF_MAX_CONCURRENT_DOWNLOADS and
+    build the download slots and executor to match.
+
+    Runs at import. Tests call it again after changing the environment; it
+    is not meant to run while downloads are in flight.
+    """
+    global YF_DOWNLOAD_THREADS, YF_MAX_CONCURRENT_DOWNLOADS
+    global _YF_DOWNLOAD_SLOTS, _YF_BATCH_EXECUTOR
+    threads = _env_int('MRD_YF_DOWNLOAD_THREADS', 4)
+    max_concurrent = _env_int('MRD_YF_MAX_CONCURRENT_DOWNLOADS', 1)
+    with _YF_BATCH_EXECUTOR_LOCK:
+        old = globals().get('_YF_BATCH_EXECUTOR')
+        YF_DOWNLOAD_THREADS = threads
+        YF_MAX_CONCURRENT_DOWNLOADS = max_concurrent
+        _YF_DOWNLOAD_SLOTS = _threading.BoundedSemaphore(max_concurrent)
+        _YF_BATCH_EXECUTOR = _ScoringTpe(
+            max_workers=max_concurrent + 1, thread_name_prefix='yf-download',
+        )
+    if old is not None:
+        old.shutdown(wait=False, cancel_futures=True)
+
+
+configure_yf_download_limits()
 
 # Phase 26.60: persistent module-level intraday-fetch executor.
 # Previously an ephemeral ThreadPoolExecutor(max_workers=12) was created
@@ -75,54 +120,126 @@ _INTRADAY_POOL = _ScoringTpe(
 
 
 def yf_batch_executor_stats() -> dict:
-    """Operator telemetry for the yfinance batch-download timeout
-    executor.  Surfaced under
-    `/system/status.provider_stats.yfinance.batch_timeout_executor.*`.
+    """Counters and limits for `_yf_download_with_timeout`, shown as
+    `yf_batch_executor` in /system/status.
+
+    timeouts counts every call the caller stopped waiting for;
+    yf_download_abandoned counts the ones that had already started (their
+    worker keeps running), and abandoned_running how many of those are
+    still going.
     """
     with _YF_BATCH_EXECUTOR_LOCK:
-        return dict(_YF_BATCH_STATS)
+        snap = dict(_YF_BATCH_STATS)
+        snap.update(
+            abandoned_running=_YF_ABANDONED_RUNNING,
+            abandoned_limit=YF_ABANDONED_LIMIT,
+            max_concurrent=YF_MAX_CONCURRENT_DOWNLOADS,
+            threads_per_download=YF_DOWNLOAD_THREADS,
+            workers=YF_MAX_CONCURRENT_DOWNLOADS + 1,
+            slot_timeout_seconds=YF_SLOT_TIMEOUT_SECONDS,
+            timeout_seconds=_YF_BATCH_TIMEOUT_SECONDS,
+        )
+    return snap
+
+
+def _yf_download_refused() -> bool:
+    """True, counted and (once a minute) logged, while YF_ABANDONED_LIMIT or
+    more abandoned downloads are still running."""
+    global _YF_REFUSAL_LOGGED_AT
+    with _YF_BATCH_EXECUTOR_LOCK:
+        running = _YF_ABANDONED_RUNNING
+        if running < YF_ABANDONED_LIMIT:
+            return False
+        _YF_BATCH_STATS['yf_download_refused'] += 1
+        now = _time.monotonic()
+        log_now = now - _YF_REFUSAL_LOGGED_AT >= _YF_REFUSAL_LOG_INTERVAL_SECONDS
+        if log_now:
+            _YF_REFUSAL_LOGGED_AT = now
+    if log_now:
+        log.warning(
+            'yf.download refused: %d abandoned downloads are still running '
+            '(limit %d); falling through to the next cascade provider',
+            running, YF_ABANDONED_LIMIT,
+        )
+    return True
+
+
+def _yf_abandoned_download_finished(_future) -> None:
+    global _YF_ABANDONED_RUNNING
+    with _YF_BATCH_EXECUTOR_LOCK:
+        _YF_ABANDONED_RUNNING = max(0, _YF_ABANDONED_RUNNING - 1)
 
 
 def _yf_download_with_timeout(**kwargs):
-    """Wrapper around `yf.download(**kwargs)` with a hard wall-clock
-    ceiling.  Returns whatever `yf.download` returned, or None on
-    timeout / error.  The hung internal thread is abandoned (daemon —
-    will exit when its socket eventually times out).
+    """Run `yf.download(**kwargs)` within the bounds described above.
+
+    Always passes threads=YF_DOWNLOAD_THREADS and progress=False. Returns
+    the frame, or None when no slot frees up within YF_SLOT_TIMEOUT_SECONDS
+    (busy), while too many abandoned calls are still running (refused), on
+    timeout, or on error. Timeouts and errors also mark a provider failure;
+    busy and refused are this process's own backpressure, so they do not.
     """
+    global _YF_ABANDONED_RUNNING
     # Pop wrapper-only kwargs that yfinance doesn't accept.
     market_hint = kwargs.pop('_market_hint', 'unknown')
+    kwargs['threads'] = YF_DOWNLOAD_THREADS
+    kwargs['progress'] = False
     with _YF_BATCH_EXECUTOR_LOCK:
-        _YF_BATCH_STATS['submits'] += 1
+        slots = _YF_DOWNLOAD_SLOTS
         executor = _YF_BATCH_EXECUTOR
-    try:
-        fut = executor.submit(yf.download, **kwargs)
-    except RuntimeError:
-        # Executor is dead — should never happen, but degrade gracefully.
+    if not slots.acquire(timeout=YF_SLOT_TIMEOUT_SECONDS):
         with _YF_BATCH_EXECUTOR_LOCK:
-            _YF_BATCH_STATS['errors'] += 1
+            _YF_BATCH_STATS['yf_download_busy'] += 1
         return None
     try:
-        out = fut.result(timeout=_YF_BATCH_TIMEOUT_SECONDS)
+        # Checked after the slot wait, so a call abandoned meanwhile counts.
+        if _yf_download_refused():
+            return None
+        with _YF_BATCH_EXECUTOR_LOCK:
+            _YF_BATCH_STATS['submits'] += 1
+        try:
+            fut = executor.submit(yf.download, **kwargs)
+        except RuntimeError:
+            # Executor shut down (only configure_yf_download_limits does that).
+            with _YF_BATCH_EXECUTOR_LOCK:
+                _YF_BATCH_STATS['errors'] += 1
+            mark_provider_failure('yf.download_timeout_or_error')
+            return None
+        try:
+            out = fut.result(timeout=_YF_BATCH_TIMEOUT_SECONDS)
+        except _ScoringFTimeout:
+            # cancel() succeeds only for a call that never started.
+            abandoned = not fut.cancel()
+            with _YF_BATCH_EXECUTOR_LOCK:
+                _YF_BATCH_STATS['timeouts'] += 1
+                if abandoned:
+                    _YF_BATCH_STATS['yf_download_abandoned'] += 1
+                    _YF_ABANDONED_RUNNING += 1
+            if abandoned:
+                # Runs at once if the call finished in the meantime.
+                fut.add_done_callback(_yf_abandoned_download_finished)
+            log.warning(
+                'yf.download timed out after %.0fs (%d symbols, market=%s); '
+                '%s and falling through to the next cascade provider',
+                _YF_BATCH_TIMEOUT_SECONDS,
+                len(kwargs.get('tickers', '').split()) if isinstance(kwargs.get('tickers'), str) else 0,
+                market_hint,
+                'abandoning the running call' if abandoned else 'it never started',
+            )
+            mark_provider_failure('yf.download_timeout_or_error')
+            return None
+        except Exception as exc:  # noqa: BLE001
+            with _YF_BATCH_EXECUTOR_LOCK:
+                _YF_BATCH_STATS['errors'] += 1
+            log.debug('yf.download raised: %s: %s', exc.__class__.__name__, exc)
+            mark_provider_failure('yf.download_timeout_or_error')
+            return None
         with _YF_BATCH_EXECUTOR_LOCK:
             _YF_BATCH_STATS['completions'] += 1
         return out
-    except _ScoringFTimeout:
-        with _YF_BATCH_EXECUTOR_LOCK:
-            _YF_BATCH_STATS['timeouts'] += 1
-        log.warning(
-            'yf.download timed out after %.0fs (%d symbols, market=%s); '
-            'abandoning hung internal threads and falling through to '
-            'the next cascade provider',
-            _YF_BATCH_TIMEOUT_SECONDS,
-            len(kwargs.get('tickers', '').split()) if isinstance(kwargs.get('tickers'), str) else 0,
-            market_hint,
-        )
-        return None
-    except Exception as exc:  # noqa: BLE001
-        with _YF_BATCH_EXECUTOR_LOCK:
-            _YF_BATCH_STATS['errors'] += 1
-        log.debug('yf.download raised: %s: %s', exc.__class__.__name__, exc)
-        return None
+    finally:
+        slots.release()
+
 
 def chunks(items: list, size: int):
     for i in range(0, len(items), size):
@@ -2144,6 +2261,61 @@ def merge_market_shape(primary: dict | None = None, secondary: dict | None = Non
     return merged
 
 
+def _fast_previous_close(fast) -> float:
+    """fast_info's previous close, taken from regular-session daily bars.
+
+    Phase 2C: yfinance's `previous_close` (0.2.66, and still 1.8.0) is the
+    last close of the previous date in 1-hour bars *including* pre- and
+    post-market, so it carries after-hours prints, and reading it costs an
+    extra request for a week of 1-hour bars. `regular_market_previous_close`
+    is the prior daily bar's close from the same 1y daily series
+    `last_price`, `open` and `day_high` read.
+    """
+    if hasattr(fast, 'regular_market_previous_close'):
+        return safe_float(getattr(fast, 'regular_market_previous_close', None))
+    if isinstance(fast, dict):
+        return safe_float(fast.get('regularMarketPreviousClose') or fast.get('previousClose'))
+    return 0.0
+
+
+def _range_1d_previous_close(tkr) -> float:
+    """The previous session's close from a Ticker's last history() call.
+
+    Only a range=1d response's chartPreviousClose is the previous session's
+    close; for longer ranges it is the close before the window. yfinance
+    may fetch fresh 5d/1h metadata behind the scenes, so the range is
+    checked rather than assumed. Returns 0.0 when unknown.
+    """
+    try:
+        meta = tkr.history_metadata or {}
+    except Exception:  # noqa: BLE001
+        return 0.0
+    if str(meta.get('range') or '') != '1d':
+        return 0.0
+    return safe_float(meta.get('chartPreviousClose'))
+
+
+def _quote_from_intraday_bars(tkr, hist, *, source: str, captured_at: str) -> dict | None:
+    """A quote from one session of intraday bars plus the request's metadata."""
+    closes = hist['Close'].dropna() if 'Close' in hist else []
+    if not len(closes):
+        return None
+    opens = hist['Open'].dropna() if 'Open' in hist else []
+    vols = hist['Volume'].dropna() if 'Volume' in hist else []
+    return quote_math.build_quote(
+        last_price=closes.iloc[-1],
+        previous_close=_range_1d_previous_close(tkr),
+        open=opens.iloc[0] if len(opens) else None,
+        day_high=hist['High'].max() if 'High' in hist else None,
+        day_low=hist['Low'].min() if 'Low' in hist else None,
+        volume=float(vols.sum()) if len(vols) else None,
+        quote_time_utc=closes.index[-1],
+        captured_at_utc=captured_at,
+        source=source,
+        market_cap=0,
+    )
+
+
 def fetch_intraday_shape(symbol: str, market: str = 'stocks') -> dict:
     """Quick intraday snapshot used by the scoring batch.
 
@@ -2174,7 +2346,7 @@ def fetch_intraday_shape(symbol: str, market: str = 'stocks') -> dict:
             fast = getattr(ticker, 'fast_info', None) or {}
             shape.update({
                 'currentPrice': safe_float(getattr(fast, 'last_price', None) if hasattr(fast, 'last_price') else fast.get('lastPrice') if isinstance(fast, dict) else None),
-                'previousClose': safe_float(getattr(fast, 'previous_close', None) if hasattr(fast, 'previous_close') else fast.get('previousClose') if isinstance(fast, dict) else None),
+                'previousClose': _fast_previous_close(fast),
                 'open': safe_float(getattr(fast, 'open', None) if hasattr(fast, 'open') else fast.get('open') if isinstance(fast, dict) else None),
                 'dayLow': safe_float(getattr(fast, 'day_low', None) if hasattr(fast, 'day_low') else fast.get('dayLow') if isinstance(fast, dict) else None),
                 'dayHigh': safe_float(getattr(fast, 'day_high', None) if hasattr(fast, 'day_high') else fast.get('dayHigh') if isinstance(fast, dict) else None),
@@ -2192,7 +2364,8 @@ def fetch_intraday_shape(symbol: str, market: str = 'stocks') -> dict:
     if needs_hist:
         try:
             if provider_budget_allowance(1):
-                hist = yf.Ticker(symbol).history(period='1d', interval='5m', auto_adjust=False)
+                hist_tkr = yf.Ticker(symbol)
+                hist = hist_tkr.history(period='1d', interval='5m', auto_adjust=False)
                 if hist is not None and not getattr(hist, 'empty', True):
                     opens = hist['Open'].dropna() if 'Open' in hist else []
                     highs = hist['High'].dropna() if 'High' in hist else []
@@ -2204,8 +2377,12 @@ def fetch_intraday_shape(symbol: str, market: str = 'stocks') -> dict:
                         'dayHigh': safe_float(highs.max()) if len(highs) else 0,
                         'dayLow': safe_float(lows.min()) if len(lows) else 0,
                         'currentPrice': safe_float(closes.iloc[-1]) if len(closes) else 0,
-                        'previousClose': safe_float(closes.iloc[0]) if len(closes) else 0,
-                        'volume': safe_float(vols.iloc[-1]) if len(vols) else 0,
+                        # Phase 2C: the previous session's close. This used
+                        # to be the first 5-minute bar's close, i.e. this
+                        # session's opening print.
+                        'previousClose': _range_1d_previous_close(hist_tkr),
+                        # The session's volume, not the last 5 minutes'.
+                        'volume': safe_float(vols.sum()) if len(vols) else 0,
                     }
         except Exception as exc:
             mark_provider_failure(str(exc))
@@ -2213,7 +2390,16 @@ def fetch_intraday_shape(symbol: str, market: str = 'stocks') -> dict:
     # downstream merge contract intact.  Detail view re-runs the full
     # fetch_fundamentals call on-demand.
     merged = merge_market_shape(shape, crypto_info, {})
-    merged = merged | hist_shape if hist_shape else merged
+    if hist_shape:
+        # Phase 2C: the bars still fill open, high, low and price, but an
+        # empty bar value no longer wipes a fast_info value, and fast_info's
+        # previous close and volume (from daily bars) are kept when present.
+        for key, value in hist_shape.items():
+            if not value:
+                continue
+            if key in ('previousClose', 'volume') and safe_float(merged.get(key)) > 0:
+                continue
+            merged[key] = value
 
     # ---- Phase 11: crypto provider hardening ----------------------------
     # The merged shape above is built from yfinance fast_info + CoinGecko +
@@ -2261,15 +2447,20 @@ def fetch_intraday_shape(symbol: str, market: str = 'stocks') -> dict:
         try:
             from app.services.daily_history_service import get_daily_history
             dh = get_daily_history(symbol, allow_fetch=False)
-            if dh is not None and not getattr(dh, 'empty', True):
-                last = dh.iloc[-1]
-                prev = dh.iloc[-2] if len(dh) > 1 else last
+            # Phase 2C: the newest bar that has a close, the OHLCV of that
+            # same bar, and the close of the bar before it. The old
+            # iloc[-1] / iloc[-2] pair broke on an in-progress last bar.
+            picked = None
+            if dh is not None and not getattr(dh, 'empty', True) and 'Close' in dh:
+                picked = quote_math.last_complete_daily_bar(dh.dropna(subset=['Close']))
+            if picked is not None:
+                _label, last, prev_close = picked
                 vols = dh['Volume'].dropna().astype(float) if 'Volume' in dh else None
                 avg_vol = float(vols.tail(30).mean()) if vols is not None and len(vols) > 0 else 0.0
                 merged.update({
                     'currentPrice': safe_float(last.get('Close')),
                     'regularMarketPrice': safe_float(last.get('Close')),
-                    'previousClose': safe_float(prev.get('Close')),
+                    'previousClose': safe_float(prev_close),
                     'open': safe_float(last.get('Open')),
                     'dayLow': safe_float(last.get('Low')),
                     'dayHigh': safe_float(last.get('High')),
@@ -2330,7 +2521,7 @@ def fetch_live_snapshot(symbol: str, market: str = 'stocks') -> dict:
         ticker = yf.Ticker(symbol)
         fast = getattr(ticker, 'fast_info', None) or {}
         last_price = safe_float(getattr(fast, 'last_price', None) if hasattr(fast, 'last_price') else fast.get('lastPrice') if isinstance(fast, dict) else None)
-        prev_close = safe_float(getattr(fast, 'previous_close', None) if hasattr(fast, 'previous_close') else fast.get('previousClose') if isinstance(fast, dict) else None)
+        prev_close = _fast_previous_close(fast)
         open_price = safe_float(getattr(fast, 'open', None) if hasattr(fast, 'open') else fast.get('open') if isinstance(fast, dict) else None)
         day_low = safe_float(getattr(fast, 'day_low', None) if hasattr(fast, 'day_low') else fast.get('dayLow') if isinstance(fast, dict) else None)
         day_high = safe_float(getattr(fast, 'day_high', None) if hasattr(fast, 'day_high') else fast.get('dayHigh') if isinstance(fast, dict) else None)
@@ -2354,28 +2545,18 @@ def fetch_live_snapshot(symbol: str, market: str = 'stocks') -> dict:
         mark_provider_failure(str(exc))
 
     # Fallback B: yfinance 1m intraday history.
+    # Phase 2C: previous_close is the previous session's close from the
+    # request's own metadata. It used to be the first 1-minute bar's close
+    # (this session's opening print), so the reported "daily" change was
+    # the change since the open. Without that metadata there is no quote
+    # here rather than a made-up one.
     try:
-        hist = yf.Ticker(symbol).history(period='1d', interval='1m', auto_adjust=False)
+        tkr = yf.Ticker(symbol)
+        hist = tkr.history(period='1d', interval='1m', auto_adjust=False)
         if hist is not None and not getattr(hist, 'empty', True):
-            close_series = hist['Close'].dropna()
-            if len(close_series) >= 1:
-                last_price = safe_float(close_series.iloc[-1])
-                prev_close = safe_float(close_series.iloc[0])
-                inferred_prev = prev_close if prev_close > 0 else last_price
-                preview_only = market == 'crypto' and (prev_close <= 0 or inferred_prev == last_price)
-                return {
-                    'last_price': last_price,
-                    'previous_close': inferred_prev,
-                    'open': safe_float(hist['Open'].dropna().iloc[0]) if 'Open' in hist and len(hist['Open'].dropna()) else 0,
-                    'day_low': safe_float(hist['Low'].dropna().min()) if 'Low' in hist else 0,
-                    'day_high': safe_float(hist['High'].dropna().max()) if 'High' in hist else 0,
-                    'volume': safe_float(hist['Volume'].dropna().iloc[-1]) if 'Volume' in hist and len(hist['Volume'].dropna()) else 0,
-                    'market_cap': 0,
-                    'captured_at_utc': captured_at,
-                    'source': 'yfinance-1m',
-                    'provider_outcome': 'preview_fallback' if preview_only else 'live_success',
-                    'preview_only': preview_only,
-                }
+            quote = _quote_from_intraday_bars(tkr, hist, source='yfinance-1m', captured_at=captured_at)
+            if quote:
+                return quote
     except Exception as exc:
         mark_provider_failure(str(exc))
 
@@ -2417,106 +2598,95 @@ def download_quotes_yfinance_only(symbols: List[str], market: str = 'stocks') ->
         captured_at = utcnowiso()
         for sym, cg in snapshots.items():
             if cg.get('currentPrice'):
-                result[sym] = {
-                    'last_price': safe_float(cg.get('currentPrice')),
-                    'previous_close': safe_float(cg.get('previousClose') or cg.get('currentPrice')),
-                    'open': safe_float(cg.get('open') or cg.get('previousClose') or cg.get('currentPrice')),
-                    'day_low': safe_float(cg.get('dayLow')),
-                    'day_high': safe_float(cg.get('dayHigh')),
-                    'volume': safe_float(cg.get('volume') or cg.get('regularMarketVolume')),
-                    'market_cap': safe_float(cg.get('marketCap')),
-                    'captured_at_utc': captured_at,
-                    'source': 'coingecko',
-                    'provider_outcome': 'live_success',
-                    'preview_only': False,
-                }
+                # Phase 2C: values unchanged (CoinGecko's rolling 24-hour
+                # window throughout); last_updated becomes quote_time_utc.
+                quote = quote_math.build_quote(
+                    last_price=safe_float(cg.get('currentPrice')),
+                    previous_close=safe_float(cg.get('previousClose') or cg.get('currentPrice')),
+                    open=safe_float(cg.get('open') or cg.get('previousClose') or cg.get('currentPrice')),
+                    day_low=safe_float(cg.get('dayLow')),
+                    day_high=safe_float(cg.get('dayHigh')),
+                    volume=safe_float(cg.get('volume') or cg.get('regularMarketVolume')),
+                    market_cap=safe_float(cg.get('marketCap')),
+                    quote_time_utc=cg.get('lastUpdated'),
+                    captured_at_utc=captured_at,
+                    source='coingecko',
+                    tz_name=quote_math.CRYPTO_TZ,
+                )
+                if quote:
+                    result[sym] = quote
         if result:
             return result
     if not provider_budget_allowance(max(1, min(len(symbols), 5))):
         return result
     warm_provider_session()
     joined = ' '.join(symbols)
-    # Phase 26.34: hard wall-clock ceiling around yf.download to keep
-    # yfinance's internal thread pool from wedging the entire snap-worker
-    # at 0 % CPU when Yahoo rate-limits.  See comment block above
-    # `_yf_download_with_timeout`.
+    # Phase 26.34 / Phase 4: a wall-clock ceiling, a bounded thread count
+    # and one download at a time. See the comment block above
+    # `_yf_download_with_timeout`, which also sets threads and progress and
+    # marks provider failures. None means busy, refused, timed out or
+    # failed; the cascade moves on to the next provider either way.
     data = _yf_download_with_timeout(
         tickers=joined,
         period='5d',
         interval='1d',
         group_by='ticker',
         auto_adjust=False,
-        progress=False,
-        threads=True,
         timeout=settings.provider_timeout_seconds,
         _market_hint=market,
     )
-    if data is None:
-        # The wrapper already logged the timeout / error.  Mark a
-        # provider failure so the upstream cascade can record it.
-        mark_provider_failure('yf.download_timeout_or_error')
-        return result
     if data is None or getattr(data, 'empty', True):
         return result
     captured_at = utcnowiso()
-    if len(symbols) == 1:
-        sym = symbols[0]
-        try:
-            close_series = data['Close'].dropna()
-            open_series = data.get('Open', pd.Series(dtype=float)).dropna()
-            high_series = data.get('High', pd.Series(dtype=float)).dropna()
-            low_series = data.get('Low', pd.Series(dtype=float)).dropna()
-            vol_series = data.get('Volume', pd.Series(dtype=float)).dropna()
-            if len(close_series) >= 2:
-                last_price = safe_float(close_series.iloc[-1])
-                previous_close = safe_float(close_series.iloc[-2])
-                result[sym] = {
-                    'last_price': last_price,
-                    'previous_close': previous_close if previous_close > 0 else last_price,
-                    'open': safe_float(open_series.iloc[-1]) if len(open_series) else 0,
-                    'day_high': safe_float(high_series.iloc[-1]) if len(high_series) else 0,
-                    'day_low': safe_float(low_series.iloc[-1]) if len(low_series) else 0,
-                    'volume': safe_float(vol_series.iloc[-1]) if len(vol_series) else 0,
-                    'captured_at_utc': captured_at, 'source': 'yfinance',
-                    'provider_outcome': 'live_success', 'preview_only': False,
-                }
-        except Exception:
-            pass
-        return result
+    # Phase 2C: one rule for both the single- and multi-symbol layouts.
+    # Each symbol's frame is read row-wise: the last row is the quote only
+    # if it has a Close (a missing Close is a session still in progress, so
+    # the next cascade stage supplies that symbol), its OHLCV comes from
+    # the same row, and previous_close from the nearest earlier row with a
+    # Close. The old code took Close.dropna().iloc[-1], which after the
+    # close could be yesterday's close next to today's open/high/low.
+    # Crypto daily bars are UTC days; stock bars are New York sessions.
+    day_tz = quote_math.CRYPTO_TZ if market == 'crypto' else quote_math.DEFAULT_TZ
     for sym in symbols:
         try:
-            frame = data[sym]
-            close_series = frame['Close'].dropna()
-            if len(close_series) >= 2:
-                last_price = safe_float(close_series.iloc[-1])
-                previous_close = safe_float(close_series.iloc[-2])
-                # Pull OHLCV for today's bar straight from the batched download
-                # so we don't need a follow-up per-symbol fetch_intraday_shape call.
-                try:
-                    open_val = safe_float(frame['Open'].dropna().iloc[-1])
-                    high_val = safe_float(frame['High'].dropna().iloc[-1])
-                    low_val = safe_float(frame['Low'].dropna().iloc[-1])
-                    vol_val = safe_float(frame['Volume'].dropna().iloc[-1])
-                except Exception:
-                    open_val = high_val = low_val = vol_val = 0
-                result[sym] = {
-                    'last_price': last_price,
-                    'previous_close': previous_close if previous_close > 0 else last_price,
-                    'open': open_val, 'day_high': high_val, 'day_low': low_val, 'volume': vol_val,
-                    'captured_at_utc': captured_at, 'source': 'yfinance',
-                    'provider_outcome': 'live_success', 'preview_only': False,
-                }
+            frame = _yf_symbol_frame(data, sym, single=len(symbols) == 1)
+            quote = quote_math.quote_from_daily_frame(
+                frame, source='yfinance', captured_at_utc=captured_at, tz_name=day_tz,
+            )
         except Exception:
             continue
+        if quote:
+            result[sym] = quote
     return result
+
+
+def _yf_symbol_frame(data, sym: str, *, single: bool):
+    """One symbol's OHLCV columns from a `yf.download(group_by='ticker')` result.
+
+    yfinance (0.2.66, and 1.8.0 unless multi_level_index=False) returns
+    (ticker, field) MultiIndex columns even for a single ticker, so the old
+    `data['Close']` single-symbol branch raised KeyError (and its
+    `pd.Series` fallbacks a NameError: this module never imported `pd`),
+    which `except Exception: pass` hid. It never produced a quote. Flat
+    columns (older yfinance) are accepted for a single-symbol download only.
+    """
+    columns = getattr(data, 'columns', None)
+    if _pd is not None and isinstance(columns, _pd.MultiIndex):
+        if sym in columns.get_level_values(0):
+            return data[sym]
+        if sym in columns.get_level_values(-1):
+            return data.xs(sym, axis=1, level=-1)
+        return None
+    return data if single else None
 
 
 def download_quotes(symbols: List[str], market: str = 'stocks') -> Dict[str, dict]:
     """Multi-provider cascade for batch quote downloads.
 
     Cascade order:
-      stocks:  yfinance -> yahoo-chart -> stooq
-      crypto:  yfinance/coingecko -> cryptocompare
+      stocks:  yfinance -> yahoo-chart -> finnhub (with a key)
+               -> stooq (opt-in: MRD_STOOQ_ENABLED=1 and a key)
+      crypto:  yfinance/coingecko -> cryptocompare -> coinpaprika
 
     Each layer only tries the symbols the previous layers failed to resolve.
     Provenance is preserved per-row via the `source` field.
@@ -2547,20 +2717,19 @@ def download_quotes(symbols: List[str], market: str = 'stocks') -> Dict[str, dic
         from app.services import api_keys as _api_keys
         if _api_keys.get('finnhub'):
             chain.append(('finnhub', finnhub_provider.fetch))
-        # Phase 26.19: only insert Stooq when its dedicated circuit-breaker
-        # is closed. When Stooq's host is unreachable from the runtime
-        # network, its CB stays open for up to 1h between probes — calling
-        # the (no-op) fetch() during that window still records call+miss
-        # in the chain, dragging the aggregate cascade hit rate down by
-        # ~25 points without recovering any actual quotes. Skipping the
-        # registration entirely while the CB is open keeps the hit-rate
-        # metric honest. The CB auto-half-opens after its cooldown so
-        # Stooq slots back in automatically when the network recovers.
+        # Phase 2B: Stooq is off by default. It joins only when
+        # MRD_STOOQ_ENABLED=1, a key is configured and its dedicated
+        # circuit is closed (stooq_provider.availability()). Like Finnhub
+        # without a key, leaving it out of the chain records no call, so
+        # an idle Stooq neither drags the hit rate down nor starts a
+        # worker thread. The circuit half-opens after its cooldown, so an
+        # enabled Stooq slots back in by itself. A failing check counts
+        # as "not available".
         try:
-            if not stooq_provider.stats_snapshot().get('circuit_open'):
-                chain.append(('stooq', stooq_provider.fetch))
+            stooq_ok, _stooq_reason = stooq_provider.availability()
         except Exception:
-            # Snapshot failure should not break the cascade.
+            stooq_ok = False
+        if stooq_ok:
             chain.append(('stooq', stooq_provider.fetch))
     return run_quote_chain(symbols, market, chain)
 
@@ -2596,6 +2765,7 @@ def score_symbol_rows(
     force_full_pass2: bool = False,
     tier1_options_refresh: bool = False,
     max_quote_age_seconds: int | None = None,
+    force_full_symbols: Iterable[str] = (),
 ) -> List[dict]:
     """Run the full scanner scoring pipeline on a list of seed rows.
 
@@ -2609,6 +2779,9 @@ def score_symbol_rows(
         options positioning, IOB, reaction clustering, volume sentiment,
         etc.) blank out the moment the priority lane upserts a cheap
         Pass-1-only row on top of a previously fully-scored row.
+
+    `force_full_symbols` additionally promotes the named batch members
+    to Pass 2, regardless of their Pass-1 rank.
     """
     if not rows:
         return []
@@ -2667,6 +2840,9 @@ def score_symbol_rows(
     # `score_from_prices(score_depth='full', **kwargs)`.
     pass2_inputs: dict[str, dict] = {}
     pass2_indices: dict[str, int] = {}  # symbol -> index in `output`
+    # Phase 2C: exchange time of the quote each row is scored from; stamped
+    # onto the final rows as quote_as_of_utc (as_of_utc stays scoring time).
+    quote_times: dict[str, str] = {}
     provider_rows = filter_supported_provider_rows(rows)
     provider_symbols = {row.get('symbol', '') for row in provider_rows if row.get('symbol')}
     try:
@@ -2866,6 +3042,8 @@ def score_symbol_rows(
                 daily_hist = None
         if live:
             save_quote(symbol, live)
+            if live.get('quote_time_utc'):
+                quote_times[symbol] = live['quote_time_utc']
             live_source = live.get('source') or ('coingecko' if str(symbol).upper().endswith('-USD') else 'yfinance')
             _live_as_of = live.get('captured_at_utc') or utcnowiso()
             _depth = 'cheap' if _TWO_PASS_ACTIVE else 'full'
@@ -2898,6 +3076,8 @@ def score_symbol_rows(
         ):
             age = quote_age_seconds(cached)
             _cached_as_of = cached.get('captured_at_utc') or utcnowiso()
+            if cached.get('quote_time_utc'):
+                quote_times[symbol] = cached['quote_time_utc']
             _depth = 'cheap' if _TWO_PASS_ACTIVE else 'full'
             scored = score_from_prices(row, safe_float(cached.get('last_price')), safe_float(cached.get('previous_close')), 'cache', age, _cached_as_of, 'cached last-good quote', fundamentals_info=intraday, use_real_options=use_real_options, daily_hist=daily_hist, reg_index_snapshot=reg_index_snapshot, score_depth=_depth)
             if intraday.get('shortName'):
@@ -3008,6 +3188,10 @@ def score_symbol_rows(
         # add more, but they can't remove anything we've already pinned.
         if force_full_pass2:
             candidates.update(pass2_inputs.keys())
+        forced_symbols = {str(symbol).strip().upper() for symbol in force_full_symbols if symbol}
+        candidates.update(
+            sym for sym in pass2_inputs if sym.upper() in forced_symbols
+        )
         # 1) Top-K by score.
         ranked = sorted(
             ((r.get('symbol') or '', float(r.get('final_score') or 0)) for r in output if r.get('symbol')),
@@ -3105,5 +3289,11 @@ def score_symbol_rows(
                 r['forward_metrics'] = None
     except Exception as exc:  # noqa: BLE001
         log.warning('future_mode_service unavailable (non-fatal): %s', exc)
+
+    # Phase 2C: after Pass 2, which rebuilds the rows it promotes.
+    for r in output:
+        qt = quote_times.get(r.get('symbol') or '')
+        if qt:
+            r['quote_as_of_utc'] = qt
 
     return output

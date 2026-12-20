@@ -485,11 +485,14 @@ def predict_price(symbol: str, forward_days: int = _DEFAULT_FORWARD_DAYS, market
     family_contributions: list[dict] = []
     aligned_weight = 0.0
     contra_weight = 0.0
+    observed_weight = 0.0
     weighted_edge = 0.0
     for fam in _FAMILY_KEYS:
         score = family_scores.get(fam)
         edge = _family_edge(score) if score is not None else 0.0
         weight = _FAMILY_WEIGHTS.get(fam, 0.1)
+        if score is not None:
+            observed_weight += weight
         weighted_edge += edge * weight
         # Alignment against the composite direction
         if direction_sign != 0:
@@ -505,13 +508,18 @@ def predict_price(symbol: str, forward_days: int = _DEFAULT_FORWARD_DAYS, market
             'contribution_pct': round(edge * weight * 100, 2),  # signed
         })
 
-    # Agreement: fraction of weight pointing the same direction as the composite.
+    # Keep agreement weighted against all families for backward-compatible
+    # drift scaling. Missing scores add no support or disagreement; neutral
+    # scores are observed but add neither.
     # Neutral composite -> agreement = 0 (no directional read to agree with).
+    total_w = sum(_FAMILY_WEIGHTS.values())
     if direction_sign == 0:
         agreement = 0.0
     else:
-        total_w = sum(_FAMILY_WEIGHTS.values())
         agreement = max(0.0, min(1.0, (aligned_weight - contra_weight) / total_w))
+    family_coverage = observed_weight / total_w if total_w > 0 else 0.0
+    disagreement = contra_weight / observed_weight if observed_weight > 0 else 0.0
+    disagreement = max(0.0, min(1.0, disagreement))
 
     # Reaction-clustering + volume-sentiment modifiers.
     rc = market_block.get('reaction_clustering') or {}
@@ -585,9 +593,15 @@ def predict_price(symbol: str, forward_days: int = _DEFAULT_FORWARD_DAYS, market
         signal_to_noise = min(2.0, abs(expected_pct_move) / band)  # cap at 2
     else:
         signal_to_noise = 0.0
-    confidence_raw = (strength * 0.4 + agreement * 0.4 + (signal_to_noise / 2.0) * 0.2)
+    conflict_penalty = contra_weight / total_w if total_w > 0 else 0.0
+    confidence_raw = (
+        strength * 0.4
+        + agreement * 0.4
+        + (signal_to_noise / 2.0) * 0.2
+        - conflict_penalty * 0.4
+    )
     confidence_pct = round(
-        min(100.0, confidence_raw * 100.0 + reg_conf_bonus + pc_conf_bonus),
+        max(0.0, min(100.0, confidence_raw * 100.0 + reg_conf_bonus + pc_conf_bonus)),
         1,
     )
 
@@ -609,9 +623,9 @@ def predict_price(symbol: str, forward_days: int = _DEFAULT_FORWARD_DAYS, market
         f"(strength {strength*100:.0f}%)."
     )
     reasoning.append(
-        f"Factor agreement: {agreement*100:.0f}% of weighted families align "
-        f"with the composite direction "
-        f"(aligned weight {aligned_weight:.2f}, contra weight {contra_weight:.2f})."
+        f"Factor agreement: {agreement*100:.0f}% net weighted support for the composite "
+        f"(coverage {family_coverage*100:.0f}%, conflicting observed weight "
+        f"{disagreement*100:.0f}%)."
     )
     reasoning.append(f"Volatility input: {atr_source_note}.")
     reasoning.append(rc_reason)
@@ -650,6 +664,8 @@ def predict_price(symbol: str, forward_days: int = _DEFAULT_FORWARD_DAYS, market
         'composite_score': round(final_score, 2),
         'confidence': confidence_pct,
         'agreement_pct': round(agreement * 100.0, 1),
+        'disagreement_pct': round(disagreement * 100.0, 1),
+        'family_coverage_pct': round(family_coverage * 100.0, 1),
         'strength_pct': round(strength * 100.0, 1),
         'atr_pct': round(atr_pct, 3),
         'sigma_pct': round(sigma_pct, 3),

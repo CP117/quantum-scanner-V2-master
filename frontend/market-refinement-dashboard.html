@@ -7,6 +7,7 @@
   <title>Market Refinement Dashboard - Ultra Scanner V1</title>
   <link href="https://api.fontshare.com/v2/css?f[]=satoshi@400,500,700&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="/frontend/styles.css">
+  <script src="/frontend/admin_token.js"></script>
 </head>
 <body>
   <a class="sr-only" href="#main">Skip to content</a>
@@ -638,8 +639,14 @@
             <button type="button" data-action="save-api-key" data-provider="alphavantage" data-testid="api-key-save-alphavantage">Save</button>
             <span class="api-key-status" id="apiKeyStatusAlphaVantage" data-testid="api-key-status-alphavantage">not set</span>
           </div>
+          <div class="api-key-row">
+            <label for="apiKeyStooq" title="Daily CSVs, best-effort. Get a key at stooq.com/q/d/?s=aapl.us&amp;get_apikey. Also needs MRD_STOOQ_ENABLED=1">Stooq</label>
+            <input id="apiKeyStooq" type="password" placeholder="paste key…" data-provider="stooq" data-testid="api-key-input-stooq" />
+            <button type="button" data-action="save-api-key" data-provider="stooq" data-testid="api-key-save-stooq">Save</button>
+            <span class="api-key-status" id="apiKeyStatusStooq" data-testid="api-key-status-stooq">not set</span>
+          </div>
         </div>
-        <p class="tracker-meta" style="margin-top:.5rem;font-size:.72rem">Currently active: Finnhub. Other slots are reserved for future cascade layers.</p>
+        <p class="tracker-meta" style="margin-top:.5rem;font-size:.72rem">Used when set: Finnhub, and Stooq when the server also runs with MRD_STOOQ_ENABLED=1. Other slots are reserved for future cascade layers.</p>
       </details>
     </aside>
 
@@ -651,7 +658,7 @@
         </div>
         <div class="header-meta">
           <a href="/regulatory.html" target="_blank" rel="noopener" class="status-chip header-link" data-testid="open-regulatory-monitor" title="SEC insider filings + USAspending awards. Opens in a new tab.">⚑ Regulatory monitor</a>
-          <a href="/predictions.html" target="_blank" rel="noopener" class="status-chip header-link" data-testid="open-prediction-tracker" title="Saved 10-day forward predictions with auto-evaluated hit/miss accuracy. Opens in a new tab.">⊹ Prediction tracker</a>
+          <a href="/predictions.html" target="_blank" rel="noopener" class="status-chip header-link" data-testid="open-prediction-tracker" title="Saved forward predictions expire after the selected number of calendar days and are automatically evaluated. Opens in a new tab.">⊹ Prediction tracker</a>
           <a href="/metrics-hub.html" target="_blank" rel="noopener" class="status-chip header-link" data-testid="open-metrics-hub" title="Metrics Hub — algorithm catalog, data-flow health, weight tuner. Opens in a new tab.">⌬ Metrics hub</a>
           <a href="/frontend/shared-analyses.html" target="_blank" rel="noopener" class="status-chip header-link" data-testid="open-shared-analyses" title="Shared Analyses gallery — every symbol shared out to social platforms, with metric snapshots. Also the source-download link. Opens in a new tab.">⇗ Shared analyses</a>
           <a href="/cross-market-squeeze.html" target="_blank" rel="noopener" class="status-chip header-link" data-testid="open-cross-market-radar" title="Cross-Market Squeeze Radar — scans stocks + crypto simultaneously, cross-ranks by SSP × PVI × cross-market-correlation.">◎ Cross-market radar</a>
